@@ -1,0 +1,23 @@
+name: tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests
+        run: python -W error::DeprecationWarning -m unittest discover -s tests -v
+      - name: Compile check (server, agent)
+        run: python -m py_compile agent.py ocspy/*.py
+      - name: Agent dry run
+        run: python agent.py --dry-run > /dev/null
