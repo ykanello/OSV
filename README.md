@@ -61,7 +61,21 @@ and source version, which is how those distros publish advisories.
   positives), vendor/product naming is irregular (hence the manual map), and Windows itself/OS patches (KBs) are not covered.
 * The Windows collectors have **not been run on a real Windows machine** (none available when written) - try `-DryRun` first.
 
-## systemd (Linux)
+## Debian / Ubuntu packages
+Two architecture-independent `.deb`s (Debian 12/13, Ubuntu 22.04/24.04; Python 3.11+, or 3.10 with `python3-tomli`):
+
+    # server (generates /etc/ocspy/ocspy.toml with a random agent token + admin password, enables the service)
+    sudo apt install ./ocspy-server_0.1.0-1_all.deb
+    # every machine to inventory
+    sudo apt install ./ocspy-agent_0.1.0-1_all.deb
+    sudo ocspy-agent-configure http://SERVER:8080 TOKEN [--scan /srv]   # enables the hourly timer + sends a first report
+
+The server listens on 127.0.0.1 by default; set `listen` in `/etc/ocspy/ocspy.toml` (ideally behind a TLS reverse proxy)
+to accept remote agents. `dpkg --purge` removes config and database. Build them yourself with `packaging/deb/build.sh`
+(needs only `dpkg-deb`); CI builds them on every push, installs them in Debian/Ubuntu containers, and attaches them to
+a GitHub release when you push a `v*` tag.
+
+## systemd (Linux, without packages)
     sudo packaging/install.sh server    # copies to /opt/ocspy, config in /etc/ocspy/ocspy.toml, enables ocspy-server
     sudo packaging/install.sh agent     # then edit /etc/ocspy/agent.env and: systemctl enable --now ocspy-agent.timer
 The server runs as a `DynamicUser` with a hardened sandbox, state in `/var/lib/ocspy`; the agent is a oneshot

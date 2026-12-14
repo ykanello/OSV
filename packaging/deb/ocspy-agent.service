@@ -1,0 +1,17 @@
+[Unit]
+Description=ocspy inventory agent (sends one report)
+Documentation=https://github.com/ykanello/OSV
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/ocspy/agent.env
+
+[Service]
+Type=oneshot
+# OCSPY_SERVER, OCSPY_TOKEN (read by the agent from its environment, so it never shows in `ps`) and OCSPY_EXTRA_ARGS
+EnvironmentFile=/etc/ocspy/agent.env
+ExecStart=/usr/bin/ocspy-agent --server ${OCSPY_SERVER} $OCSPY_EXTRA_ARGS
+TimeoutStartSec=15min
+Nice=10
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=read-only

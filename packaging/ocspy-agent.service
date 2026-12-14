@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=oneshot
 # /etc/ocspy/agent.env:  OCSPY_SERVER=https://inv.example  OCSPY_TOKEN=...   (0600)
 EnvironmentFile=/etc/ocspy/agent.env
-ExecStart=/usr/bin/python3 /opt/ocspy/agent.py --server ${OCSPY_SERVER} --token ${OCSPY_TOKEN} $OCSPY_EXTRA_ARGS
+ExecStart=/usr/bin/python3 /opt/ocspy/agent.py --server ${OCSPY_SERVER} $OCSPY_EXTRA_ARGS
 TimeoutStartSec=15min
 Nice=10
 ProtectHome=read-only

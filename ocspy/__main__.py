@@ -4,7 +4,10 @@ import secrets
 import sys
 import threading
 import time
-import tomllib
+try:
+    import tomllib
+except ImportError:          # Python < 3.11 (Ubuntu 22.04): python3-tomli
+    import tomli as tomllib
 
 from . import feed, notify, store, web
 

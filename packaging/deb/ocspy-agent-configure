@@ -1,0 +1,21 @@
+#!/bin/sh
+# Point this machine's agent at an ocspy server, enable the hourly timer and send a first report.
+#   sudo ocspy-agent-configure http://inventory.example:8080 TOKEN [extra agent args, e.g. --scan /srv]
+set -eu
+if [ $# -lt 2 ]; then
+  echo "usage: ocspy-agent-configure SERVER_URL TOKEN [agent args...]" >&2; exit 1
+fi
+server=$1; token=$2; shift 2; extra="$*"
+case "$server$token$extra" in
+  *'"'*|*'\'*|*'$'*|*'`'*|*'
+'*) echo "error: quotes, backslashes, \$, backticks and newlines are not allowed" >&2; exit 1 ;;
+esac
+umask 077
+printf 'OCSPY_SERVER="%s"\nOCSPY_TOKEN="%s"\nOCSPY_EXTRA_ARGS="%s"\n' "$server" "$token" "$extra" > /etc/ocspy/agent.env
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload
+  systemctl enable --now ocspy-agent.timer
+  systemctl start ocspy-agent.service && echo "first report sent"
+else
+  echo "systemd not running: run 'ocspy-agent --server $server' from cron instead"
+fi

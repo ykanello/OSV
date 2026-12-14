@@ -1,0 +1,33 @@
+[Unit]
+Description=ocspy inventory + vulnerability server
+Documentation=https://github.com/ykanello/OSV
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=ocspy
+WorkingDirectory=/var/lib/ocspy
+Environment=PYTHONUNBUFFERED=1
+# the config holds the agent token / admin password / SMTP password: root:root 0600, handed in as a credential
+LoadCredential=ocspy.toml:/etc/ocspy/ocspy.toml
+ExecStart=/usr/bin/ocspy serve -c ${CREDENTIALS_DIRECTORY}/ocspy.toml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
