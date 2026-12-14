@@ -1,0 +1,19 @@
+[server]
+listen = "0.0.0.0:8080"
+db = "ocspy.db"
+agent_token = "CHANGE-ME"        # python -m ocspy token
+admin_user = "admin"
+admin_password = ""              # set it! empty = web UI is open
+
+[feed]
+interval_minutes = 30            # how often to poll the OSV change stream
+
+[notify]
+min_severity = "MEDIUM"          # LOW | MEDIUM | HIGH | CRITICAL (UNKNOWN severity always notifies)
+only_fixable = false             # true = only notify when an updated version exists
+webhooks = []                    # Slack / Mattermost / Discord / generic JSON endpoints
+# command = "/usr/local/bin/page-oncall"   # gets {"text":..., "alerts":[...]} on stdin
+
+# [notify.smtp]
+# host = "smtp.example.com"; port = 587; starttls = true
+# user = "..."; password = "..."; from = "ocspy@example.com"; to = ["secops@example.com"]

@@ -1,0 +1,272 @@
+"""SQLite schema, inventory ingestion, vulnerability ingestion and matching."""
+import json
+import math
+import re
+import sqlite3
+from datetime import datetime, timezone
+
+from . import versions as V
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS hosts(
+  id INTEGER PRIMARY KEY, hostname TEXT UNIQUE NOT NULL, os_id TEXT, os_version TEXT, os_pretty TEXT,
+  kernel TEXT, arch TEXT, ip TEXT, cpus INTEGER, mem_mb INTEGER, ecosystem TEXT,
+  first_seen TEXT, last_seen TEXT);
+CREATE TABLE IF NOT EXISTS software(
+  id INTEGER PRIMARY KEY, host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, version TEXT NOT NULL, source TEXT NOT NULL, location TEXT NOT NULL DEFAULT '',
+  src_name TEXT, src_version TEXT, eco TEXT, match_name TEXT, first_seen TEXT,
+  UNIQUE(host_id,name,version,source,location));
+CREATE INDEX IF NOT EXISTS software_match ON software(eco, match_name);
+CREATE INDEX IF NOT EXISTS software_name ON software(name);
+CREATE TABLE IF NOT EXISTS vulns(
+  id TEXT PRIMARY KEY, summary TEXT, severity TEXT, cvss REAL, published TEXT, modified TEXT,
+  aliases TEXT, url TEXT, withdrawn TEXT, ingested TEXT);
+CREATE TABLE IF NOT EXISTS affected(
+  id INTEGER PRIMARY KEY, vuln_id TEXT NOT NULL REFERENCES vulns(id) ON DELETE CASCADE,
+  eco TEXT, package TEXT, ranges TEXT, versions TEXT);
+CREATE INDEX IF NOT EXISTS affected_pkg ON affected(eco, package);
+CREATE INDEX IF NOT EXISTS affected_vuln ON affected(vuln_id);
+CREATE TABLE IF NOT EXISTS alerts(
+  id INTEGER PRIMARY KEY, host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+  pkg TEXT, version TEXT, source TEXT, location TEXT NOT NULL DEFAULT '',
+  vuln_id TEXT NOT NULL REFERENCES vulns(id) ON DELETE CASCADE, fixed TEXT,
+  status TEXT NOT NULL DEFAULT 'open', first_seen TEXT, resolved_at TEXT, resolved_why TEXT, notified_at TEXT,
+  UNIQUE(host_id,pkg,version,source,location,vuln_id));
+CREATE INDEX IF NOT EXISTS alerts_status ON alerts(status, id);
+CREATE TABLE IF NOT EXISTS feed_state(
+  base TEXT PRIMARY KEY, cursor TEXT, wanted TEXT, last_run TEXT, last_error TEXT, last_count INTEGER);
+CREATE TABLE IF NOT EXISTS tracked(eco TEXT, package TEXT, synced TEXT, PRIMARY KEY(eco, package));
+"""
+
+OS_SOURCES = ("dpkg", "rpm", "apk")
+LANG_ECO = {"pip": "PyPI", "npm": "npm"}
+SEV_RANK = {"UNKNOWN": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def connect(path):
+    conn = sqlite3.connect(path, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+# ------------------------------------------------------------ normalisation
+def host_ecosystem(h):
+    """Map os-release data to the OSV ecosystem string used by advisories."""
+    osid, ver = (h.get("os_id") or "").lower(), h.get("os_version") or ""
+    major = ver.split(".")[0]
+    if not ver:
+        return None
+    if osid == "debian":
+        return f"Debian:{major}"
+    if osid == "ubuntu":
+        return f"Ubuntu:{ver}"
+    if osid == "alpine":
+        return "Alpine:v" + ".".join(ver.split(".")[:2])
+    if osid == "rocky":
+        return f"Rocky Linux:{major}"
+    if osid == "almalinux":
+        return f"AlmaLinux:{major}"
+    return None
+
+
+def norm_eco(eco):
+    eco = re.sub(r":LTS$", "", eco or "")
+    return eco
+
+
+def norm_name(eco, name):
+    if (eco or "").startswith("PyPI"):
+        return re.sub(r"[-_.]+", "-", name).lower()
+    return name
+
+
+def sw_eco(source, host_eco):
+    if source in OS_SOURCES:
+        return host_eco
+    return LANG_ECO.get(source)
+
+
+# ------------------------------------------------------------ severity
+def cvss3_score(vec):
+    try:
+        m = dict(p.split(":") for p in vec.split("/")[1:])
+        S = m["S"] == "C"
+        AV = {"N": .85, "A": .62, "L": .55, "P": .2}[m["AV"]]
+        AC = {"L": .77, "H": .44}[m["AC"]]
+        PR = ({"N": .85, "L": .68, "H": .5} if S else {"N": .85, "L": .62, "H": .27})[m["PR"]]
+        UI = {"N": .85, "R": .62}[m["UI"]]
+        c, i, a = (({"H": .56, "L": .22, "N": 0})[m[k]] for k in "CIA")
+    except (KeyError, ValueError):
+        return None
+    iss = 1 - (1 - c) * (1 - i) * (1 - a)
+    imp = 7.52 * (iss - .029) - 3.25 * (iss - .02) ** 15 if S else 6.42 * iss
+    if imp <= 0:
+        return 0.0
+    base = min((1.08 if S else 1) * (imp + 8.22 * AV * AC * PR * UI), 10)
+    return math.ceil(base * 10 - 1e-9) / 10
+
+
+def label(score):
+    if score is None:
+        return "UNKNOWN"
+    return "CRITICAL" if score >= 9 else "HIGH" if score >= 7 else "MEDIUM" if score >= 4 else "LOW" if score > 0 else "UNKNOWN"
+
+
+def severity_of(obj):
+    score = None
+    for s in obj.get("severity", []):
+        if s.get("type", "").startswith("CVSS_V3"):
+            score = cvss3_score(s.get("score", ""))
+    if score is not None:
+        return label(score), score
+    ds = str(obj.get("database_specific", {}).get("severity", "")).upper()
+    ds = {"MODERATE": "MEDIUM", "IMPORTANT": "HIGH"}.get(ds, ds)
+    return (ds if ds in SEV_RANK else "UNKNOWN"), None
+
+
+# ------------------------------------------------------------ inventory
+def _ins_alert(conn, host_id, sw, vuln_id, fixed):
+    conn.execute(
+        """INSERT INTO alerts(host_id,pkg,version,source,location,vuln_id,fixed,status,first_seen)
+           VALUES(?,?,?,?,?,?,?, 'open', ?)
+           ON CONFLICT(host_id,pkg,version,source,location,vuln_id) DO UPDATE SET
+             fixed=excluded.fixed,
+             notified_at=CASE WHEN status='resolved' THEN NULL ELSE notified_at END,
+             resolved_at=CASE WHEN status='resolved' THEN NULL ELSE resolved_at END,
+             status=CASE WHEN status='resolved' THEN 'open' ELSE status END""",
+        (host_id, sw["name"], sw["version"], sw["source"], sw["location"], vuln_id, fixed, now()))
+
+
+def match_software(conn, rows):
+    """Evaluate software rows against stored advisories. Returns number of alerts touched."""
+    n = 0
+    for r in rows:
+        if not r["eco"]:
+            continue
+        ver = r["src_version"] or r["version"]
+        for a in conn.execute(
+                """SELECT a.vuln_id,a.ranges,a.versions FROM affected a JOIN vulns v ON v.id=a.vuln_id
+                   WHERE a.eco=? AND a.package=? AND v.withdrawn IS NULL""", (r["eco"], r["match_name"])):
+            hit, fixed = V.is_affected(r["eco"], ver, json.loads(a["ranges"]), json.loads(a["versions"]))
+            if hit:
+                _ins_alert(conn, r["host_id"], r, a["vuln_id"], fixed)
+                n += 1
+    return n
+
+
+def ingest_inventory(conn, rep):
+    h = rep["host"]
+    host_eco = host_ecosystem(h)
+    ts = now()
+    with conn:
+        conn.execute(
+            """INSERT INTO hosts(hostname,os_id,os_version,os_pretty,kernel,arch,ip,cpus,mem_mb,ecosystem,first_seen,last_seen)
+               VALUES(:hostname,:os_id,:os_version,:os_pretty,:kernel,:arch,:ip,:cpus,:mem_mb,:eco,:ts,:ts)
+               ON CONFLICT(hostname) DO UPDATE SET os_id=:os_id,os_version=:os_version,os_pretty=:os_pretty,
+                 kernel=:kernel,arch=:arch,ip=:ip,cpus=:cpus,mem_mb=:mem_mb,ecosystem=:eco,last_seen=:ts""",
+            {**{k: h.get(k) for k in ("hostname", "os_id", "os_version", "os_pretty", "kernel", "arch", "ip", "cpus", "mem_mb")},
+             "eco": host_eco, "ts": ts})
+        host_id = conn.execute("SELECT id FROM hosts WHERE hostname=?", (h["hostname"],)).fetchone()["id"]
+        incoming = {}
+        for p in rep.get("packages", []):
+            if not p.get("name") or not p.get("version"):
+                continue
+            incoming[(p["name"], p["version"], p["source"], p.get("location") or "")] = p
+        have = {(r["name"], r["version"], r["source"], r["location"]): r["id"]
+                for r in conn.execute("SELECT id,name,version,source,location FROM software WHERE host_id=?", (host_id,))}
+        for k, sid in have.items():
+            if k not in incoming:
+                conn.execute("DELETE FROM software WHERE id=?", (sid,))
+        new_ids = []
+        for k, p in incoming.items():
+            eco = sw_eco(p["source"], host_eco)
+            src = p.get("src_name") or p["name"]
+            mname = norm_name(eco, src)
+            if k in have:   # refresh derived columns (e.g. host OS upgraded)
+                conn.execute("UPDATE software SET eco=?,match_name=?,src_name=?,src_version=? WHERE id=?",
+                             (eco, mname, p.get("src_name"), p.get("src_version"), have[k]))
+                continue
+            cur = conn.execute(
+                """INSERT INTO software(host_id,name,version,source,location,src_name,src_version,eco,match_name,first_seen)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (host_id, p["name"], p["version"], p["source"], k[3], p.get("src_name"), p.get("src_version"), eco, mname, ts))
+            new_ids.append(cur.lastrowid)
+            if p["source"] in LANG_ECO:
+                conn.execute("INSERT OR IGNORE INTO tracked(eco,package) VALUES(?,?)", (eco, mname))
+        # alerts whose software vanished (upgraded/removed) are resolved
+        conn.execute(
+            """UPDATE alerts SET status='resolved', resolved_at=?, resolved_why='package updated or removed'
+               WHERE host_id=? AND status!='resolved' AND NOT EXISTS(
+                 SELECT 1 FROM software s WHERE s.host_id=alerts.host_id AND s.name=alerts.pkg AND s.version=alerts.version
+                   AND s.source=alerts.source AND s.location=alerts.location)""", (ts, host_id))
+        # (re)match everything new + everything on this host whose eco may have changed
+        rows = conn.execute("SELECT * FROM software WHERE host_id=?", (host_id,)).fetchall()
+        match_software(conn, rows)
+    return host_id, len(new_ids)
+
+
+# ------------------------------------------------------------ vulnerabilities
+def make_filter(conn):
+    os_eco = {r[0] for r in conn.execute(
+        "SELECT DISTINCT eco FROM software WHERE eco IS NOT NULL AND source IN ('dpkg','rpm','apk')")}
+    tracked = {(r[0], r[1]) for r in conn.execute("SELECT eco,package FROM tracked")}
+    return lambda eco, name: eco in os_eco or (eco, name) in tracked
+
+
+def upsert_vuln(conn, obj, relevant):
+    """Store an OSV record (only the parts relevant to our inventory) and re-match. Returns True if stored."""
+    vid = obj["id"]
+    aff = []
+    for a in obj.get("affected", []):
+        pkg = a.get("package") or {}
+        eco = norm_eco(pkg.get("ecosystem"))
+        name = norm_name(eco, pkg.get("name", ""))
+        if eco and name and relevant(eco, name):
+            aff.append((eco, name, json.dumps(a.get("ranges", [])), json.dumps(a.get("versions", []))))
+    if not aff:
+        conn.execute("DELETE FROM vulns WHERE id=?", (vid,))   # no longer relevant (cascade)
+        return False
+    sev, score = severity_of(obj)
+    summary = obj.get("summary") or (obj.get("details") or "").strip().split("\n")[0][:300]
+    aliases = ",".join(obj.get("aliases", []) + obj.get("upstream", []))
+    url = next((r["url"] for r in obj.get("references", []) if r.get("type") == "ADVISORY"),
+               (obj.get("references") or [{}])[0].get("url"))
+    conn.execute(
+        """INSERT INTO vulns(id,summary,severity,cvss,published,modified,aliases,url,withdrawn,ingested)
+           VALUES(?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(id) DO UPDATE SET summary=excluded.summary,severity=excluded.severity,cvss=excluded.cvss,
+             published=excluded.published,modified=excluded.modified,aliases=excluded.aliases,url=excluded.url,
+             withdrawn=excluded.withdrawn,ingested=excluded.ingested""",
+        (vid, summary, sev, score, obj.get("published"), obj.get("modified"), aliases, url,
+         obj.get("withdrawn"), now()))
+    conn.execute("DELETE FROM affected WHERE vuln_id=?", (vid,))
+    conn.executemany("INSERT INTO affected(vuln_id,eco,package,ranges,versions) VALUES(?,?,?,?,?)",
+                     [(vid, *a) for a in aff])
+    refresh_vuln_alerts(conn, vid, withdrawn=bool(obj.get("withdrawn")))
+    return True
+
+
+def refresh_vuln_alerts(conn, vid, withdrawn=False):
+    hits = set()
+    if not withdrawn:
+        for a in conn.execute("SELECT * FROM affected WHERE vuln_id=?", (vid,)).fetchall():
+            for r in conn.execute("SELECT * FROM software WHERE eco=? AND match_name=?", (a["eco"], a["package"])).fetchall():
+                ok, fixed = V.is_affected(a["eco"], r["src_version"] or r["version"],
+                                          json.loads(a["ranges"]), json.loads(a["versions"]))
+                if ok:
+                    _ins_alert(conn, r["host_id"], r, vid, fixed)
+                    hits.add((r["host_id"], r["name"], r["version"], r["source"], r["location"]))
+    for al in conn.execute("SELECT id,host_id,pkg,version,source,location FROM alerts WHERE vuln_id=? AND status!='resolved'",
+                           (vid,)).fetchall():
+        if (al["host_id"], al["pkg"], al["version"], al["source"], al["location"]) not in hits:
+            conn.execute("UPDATE alerts SET status='resolved',resolved_at=?,resolved_why=? WHERE id=?",
+                         (now(), "advisory withdrawn" if withdrawn else "advisory changed", al["id"]))

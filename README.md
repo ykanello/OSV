@@ -1,0 +1,61 @@
+# ocspy
+
+A small rewrite of the OCS Inventory idea, centred on **software components and their vulnerabilities**.
+
+* Python 3.11+ standard library only - no pip install, no Perl, no MySQL, no JavaScript.
+* SQLite (WAL) in one file.
+* Agent = one Python file. Server = `python -m ocspy serve`.
+* Vulnerability **stream**: follows the [OSV.dev](https://osv.dev) per-ecosystem change feed, matches every new or
+  modified advisory against what is installed, and raises an alert per (host, component, advisory).
+  Alerts auto-resolve when the package is upgraded/removed or the advisory is withdrawn.
+
+## Quick start
+    python -m ocspy token                      # -> agent token
+    cp ocspy.example.toml ocspy.toml           # set agent_token, admin_password, webhooks...
+    python -m ocspy serve -c ocspy.toml        # UI on :8080, feed poller + notifier in background
+    # on each machine (cron / systemd timer):
+    python agent.py --server http://HOST:8080 --token TOKEN [--scan /srv --scan /opt]
+
+`python -m ocspy sync -c ocspy.toml` and `... notify ...` run one cycle by hand.
+
+## What is collected
+dpkg, rpm and apk packages (Debian/Ubuntu, Rocky/Alma/RHEL-family, Alpine), global pip and npm packages, plus
+`--scan DIR` for libraries bundled with applications (venv `*.dist-info`, `node_modules/**/package.json`).
+Basic host data: OS, kernel, arch, IP, CPU count, RAM. Debian/Ubuntu packages are matched by *source* package
+and source version, which is how those distros publish advisories.
+
+## How matching works
+1. Host OS -> advisory ecosystem (`Debian:12`, `Ubuntu:24.04`, `Alpine:v3.20`, `Rocky Linux:9`, ...).
+2. OS ecosystems: first run downloads `<eco>/all.zip`, then polls `<eco>/modified_id.csv` for anything newer than the
+   cursor. Only advisories for ecosystems you actually run are kept.
+3. PyPI/npm are too large to mirror: advisories are kept only for packages in your inventory. New packages are
+   back-filled through `api.osv.dev`; the change stream keeps them current.
+4. Ranges are evaluated with native comparators (dpkg, rpm, apk, PEP 440, semver) per the OSV range spec.
+5. New open alerts are pushed as one digest per cycle to webhook / SMTP / command. UI also has
+   `/alerts.atom` and `/api/alerts?after=<id>` (JSON) for pulling.
+
+## Limits (be aware)
+* Distro advisories only exist for *supported* releases; an EOL OS shows inventory but no alerts (host page says so).
+* Vendor-patched backports are handled correctly only because distro advisories use distro versions.
+  Software installed from tarballs/containers is only seen via `--scan` for pip/npm.
+* Severity is computed from CVSS v3 vectors when present, else from the source's label; otherwise `UNKNOWN`
+  (which always notifies). CVSS v4/v2 vectors are not scored.
+* No Windows/macOS collectors, no hardware depth, no network discovery, no remote deploy - by design.
+* Put the UI behind TLS (reverse proxy) when exposing it; agent token and basic-auth password travel in clear otherwise.
+
+## Tests
+    python -m unittest discover -s tests
+
+## Windows
+* `windows/ocspy-agent.ps1` (PowerShell 5.1+, no Python needed) or `agent.py` on Windows (reads the registry via `winreg`).
+  Both report installed programs (HKLM 64/32-bit + HKCU), global pip/npm, and `-Scan`/`--scan` directories.
+* **Matching limit:** OSV has no ecosystem for Windows applications, so Windows programs (source `win`) are *inventoried
+  but not matched* (the UI marks them "not matchable"). Python/npm libraries on Windows are matched normally.
+  Matching Windows apps needs CPE/NVD data - a separate, noisier feed that is not implemented.
+* The Windows collectors have **not been run on a real Windows machine** (none available when written) - try `-DryRun` first.
+
+## systemd (Linux)
+    sudo packaging/install.sh server    # copies to /opt/ocspy, config in /etc/ocspy/ocspy.toml, enables ocspy-server
+    sudo packaging/install.sh agent     # then edit /etc/ocspy/agent.env and: systemctl enable --now ocspy-agent.timer
+The server runs as a `DynamicUser` with a hardened sandbox, state in `/var/lib/ocspy`; the agent is a oneshot
+service fired hourly (randomised delay) by `ocspy-agent.timer`.

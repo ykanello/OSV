@@ -1,0 +1,34 @@
+[Unit]
+Description=ocspy inventory + vulnerability server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=ocspy
+ConfigurationDirectory=ocspy
+WorkingDirectory=/var/lib/ocspy
+Environment=PYTHONPATH=/opt/ocspy PYTHONUNBUFFERED=1
+# config holds the agent token / SMTP password: keep it root:root 0600 (read via LoadCredential)
+LoadCredential=ocspy.toml:/etc/ocspy/ocspy.toml
+ExecStart=/usr/bin/python3 -m ocspy serve -c ${CREDENTIALS_DIRECTORY}/ocspy.toml
+Restart=on-failure
+RestartSec=5
+# hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

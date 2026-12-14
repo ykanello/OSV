@@ -1,0 +1,248 @@
+"""Minimal server-rendered web UI + agent/JSON/Atom endpoints. No JavaScript."""
+import base64
+import hmac
+import json
+import urllib.parse
+from html import escape as e
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import store
+
+CSS = """body{font:14px/1.4 system-ui,sans-serif;margin:0 auto;max-width:1100px;padding:0 1em;color:#222}
+nav a{margin-right:1em}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:3px 6px;text-align:left;vertical-align:top}
+th{background:#f4f4f4}.CRITICAL{background:#f5b7b1}.HIGH{background:#fad7a0}.MEDIUM{background:#fcf3cf}.LOW{background:#d6eaf8}
+.resolved{color:#888}.n{text-align:right}form{display:inline}input,button{font:inherit}small{color:#666}"""
+
+SEV_SQL = "CASE v.severity WHEN 'CRITICAL' THEN 4 WHEN 'HIGH' THEN 3 WHEN 'MEDIUM' THEN 2 WHEN 'LOW' THEN 1 ELSE 0 END"
+
+
+def page(title, body):
+    nav = " ".join(f'<a href="{u}">{t}</a>' for u, t in
+                   [("/", "Dashboard"), ("/alerts", "Alerts"), ("/hosts", "Hosts"), ("/software", "Software"),
+                    ("/vulns", "Vulnerabilities"), ("/feeds", "Feed status")])
+    return (f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+            f"<title>{e(title)} - ocspy</title><style>{CSS}</style><nav><h2>ocspy</h2>{nav}</nav><h3>{e(title)}</h3>{body}").encode()
+
+
+def table(headers, rows):
+    h = "".join(f"<th>{e(x)}</th>" for x in headers)
+    return f"<table><tr>{h}</tr>{''.join(rows)}</table>" if rows else "<p><i>nothing here</i></p>"
+
+
+def alert_rows(rs, ack=True):
+    out = []
+    for r in rs:
+        form = (f'<form method=post action="/alerts/ack"><input type=hidden name=id value={r["id"]}>'
+                f'<button>ack</button></form>') if ack and r["status"] == "open" else ""
+        cv = f' {r["cvss"]}' if r["cvss"] else ""
+        out.append(
+            f'<tr class="{e(r["status"])}"><td class="{e(r["severity"])}">{e(r["severity"])}{cv}</td>'
+            f'<td><a href="/host?id={r["host_id"]}">{e(r["hostname"])}</a></td>'
+            f'<td><a href="/software?name={urllib.parse.quote(r["pkg"])}">{e(r["pkg"])}</a> {e(r["version"])} <small>{e(r["source"])}</small></td>'
+            f'<td><a href="/vuln?id={urllib.parse.quote(r["vuln_id"])}">{e(r["vuln_id"])}</a><br><small>{e(r["summary"] or "")[:140]}</small></td>'
+            f'<td>{e(r["fixed"] or "no fix known")}</td><td><small>{e(r["first_seen"])}</small></td>'
+            f'<td>{e(r["status"])} {form}</td></tr>')
+    return out
+
+
+ALERT_SQL = f"""SELECT a.*,h.hostname,v.summary,v.severity,v.cvss FROM alerts a JOIN hosts h ON h.id=a.host_id
+                JOIN vulns v ON v.id=a.vuln_id"""
+ALERT_HDR = ["Severity", "Host", "Installed", "Vulnerability", "Fixed in", "First seen", "Status"]
+
+
+def make_handler(cfg, dbfactory, sync_event):
+    s = cfg.get("server", {})
+    token, user, pw = s.get("agent_token", ""), s.get("admin_user", "admin"), s.get("admin_password", "")
+
+    class H(BaseHTTPRequestHandler):
+        server_version = "ocspy"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body, ctype="text/html; charset=utf-8", headers=()):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+            for k, v in headers:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _auth(self):
+            if not pw:
+                return True
+            h = self.headers.get("Authorization", "")
+            if h.startswith("Basic "):
+                try:
+                    u, _, p = base64.b64decode(h[6:]).decode().partition(":")
+                    if hmac.compare_digest(u, user) and hmac.compare_digest(p, pw):
+                        return True
+                except Exception:
+                    pass
+            self._send(401, b"auth required", "text/plain", [("WWW-Authenticate", 'Basic realm="ocspy"')])
+            return False
+
+        # ------------------------------------------------------------ GET
+        def do_GET(self):
+            if not self._auth():
+                return
+            u = urllib.parse.urlparse(self.path)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            db = dbfactory()
+            try:
+                fn = {"/": self.dashboard, "/alerts": self.alerts, "/hosts": self.hosts, "/host": self.host,
+                      "/software": self.software, "/vulns": self.vulns, "/vuln": self.vuln, "/feeds": self.feeds,
+                      "/api/alerts": self.api_alerts, "/alerts.atom": self.atom}.get(u.path)
+                if not fn:
+                    return self._send(404, page("Not found", "<p>no such page</p>"))
+                fn(db, q)
+            finally:
+                db.close()
+
+        def dashboard(self, db, q):
+            c = lambda sql: db.execute(sql).fetchone()[0]
+            by = {r[0]: r[1] for r in db.execute(
+                "SELECT v.severity,COUNT(*) FROM alerts a JOIN vulns v ON v.id=a.vuln_id WHERE a.status='open' GROUP BY 1")}
+            sev = " &middot; ".join(f'<span class="{k}">&nbsp;{k}: {by.get(k, 0)}&nbsp;</span>'
+                                    for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"))
+            top = db.execute(f"{ALERT_SQL} WHERE a.status='open' ORDER BY {SEV_SQL} DESC, COALESCE(v.cvss,0) DESC, a.id DESC LIMIT 25").fetchall()
+            body = (f"<p>{c('SELECT COUNT(*) FROM hosts')} hosts &middot; {c('SELECT COUNT(*) FROM software')} installed components "
+                    f"&middot; {c('SELECT COUNT(DISTINCT name) FROM software')} distinct &middot; {c('SELECT COUNT(*) FROM vulns')} relevant advisories</p>"
+                    f"<p>Open alerts: {sev}</p>" + table(ALERT_HDR, alert_rows(top)) + '<p><a href="/alerts">all alerts</a></p>')
+            self._send(200, page("Dashboard", body))
+
+        def alerts(self, db, q):
+            st = q.get("status", "open")
+            rows = db.execute(f"{ALERT_SQL} WHERE a.status=? ORDER BY {SEV_SQL} DESC, a.id DESC LIMIT 1000", (st,)).fetchall()
+            tabs = " | ".join(f'<a href="/alerts?status={x}">{x}</a>' for x in ("open", "acked", "resolved"))
+            self._send(200, page(f"Alerts ({st})", f"<p>{tabs} &middot; <a href='/alerts.atom'>atom</a> &middot; <a href='/api/alerts'>json</a></p>"
+                                 + table(ALERT_HDR, alert_rows(rows))))
+
+        def hosts(self, db, q):
+            rows = [f'<tr><td><a href="/host?id={r["id"]}">{e(r["hostname"])}</a></td><td>{e(r["os_pretty"] or "")}</td>'
+                    f'<td>{e(r["ip"] or "")}</td><td class=n>{r["pkgs"]}</td><td class=n>{r["open_alerts"]}</td><td>{e(r["last_seen"])}</td></tr>'
+                    for r in db.execute("""SELECT h.*,(SELECT COUNT(*) FROM software WHERE host_id=h.id) pkgs,
+                         (SELECT COUNT(*) FROM alerts WHERE host_id=h.id AND status='open') open_alerts
+                         FROM hosts h ORDER BY open_alerts DESC, hostname""")]
+            self._send(200, page("Hosts", table(["Host", "OS", "IP", "Components", "Open alerts", "Last seen"], rows)))
+
+        def host(self, db, q):
+            h = db.execute("SELECT * FROM hosts WHERE id=?", (q.get("id", 0),)).fetchone()
+            if not h:
+                return self._send(404, page("Not found", ""))
+            al = db.execute(f"{ALERT_SQL} WHERE a.host_id=? AND a.status!='resolved' ORDER BY {SEV_SQL} DESC", (h["id"],)).fetchall()
+            sw = [f'<tr><td>{e(r["name"])}</td><td>{e(r["version"])}</td><td>{e(r["source"])}</td><td><small>{e(r["location"])}</small></td>'
+                  f'<td>{"" if r["eco"] else "<small>not matchable</small>"}</td></tr>'
+                  for r in db.execute("SELECT * FROM software WHERE host_id=? ORDER BY source,name", (h["id"],))]
+            info = (f"<p>{e(h['os_pretty'] or '')} &middot; kernel {e(h['kernel'] or '')} &middot; {e(h['arch'] or '')} &middot; {h['cpus']} cpu &middot; "
+                    f"{h['mem_mb']} MB &middot; {e(h['ip'] or '')}<br><small>advisory ecosystem: {e(h['ecosystem'] or 'unknown - OS not supported for matching')}"
+                    f" &middot; last seen {e(h['last_seen'])}</small></p>")
+            self._send(200, page(h["hostname"], info + "<h4>Vulnerable components</h4>" + table(ALERT_HDR, alert_rows(al))
+                                 + "<h4>Installed software</h4>" + table(["Name", "Version", "Source", "Location", ""], sw)))
+
+        def software(self, db, q):
+            name, like = q.get("name"), q.get("q", "")
+            if name:
+                rows = [f'<tr><td><a href="/host?id={r["host_id"]}">{e(r["hostname"])}</a></td><td>{e(r["version"])}</td><td>{e(r["source"])}</td>'
+                        f'<td><small>{e(r["location"])}</small></td><td>{r["open_alerts"]}</td></tr>'
+                        for r in db.execute("""SELECT s.*,h.hostname,(SELECT COUNT(*) FROM alerts a WHERE a.host_id=s.host_id AND a.pkg=s.name
+                             AND a.version=s.version AND a.source=s.source AND a.location=s.location AND a.status='open') open_alerts
+                             FROM software s JOIN hosts h ON h.id=s.host_id WHERE s.name=? ORDER BY s.version, h.hostname""", (name,))]
+                return self._send(200, page(f"Software: {name}", table(["Host", "Version", "Source", "Location", "Open alerts"], rows)))
+            rows = [f'<tr><td><a href="/software?name={urllib.parse.quote(r["name"])}">{e(r["name"])}</a></td><td>{e(r["version"])}</td>'
+                    f'<td>{e(r["source"])}</td><td class=n>{r["hosts"]}</td><td class=n>{r["vulnerable"] or ""}</td></tr>'
+                    for r in db.execute("""SELECT name,version,source,COUNT(DISTINCT host_id) hosts,
+                         (SELECT COUNT(DISTINCT a.vuln_id) FROM alerts a WHERE a.pkg=s.name AND a.version=s.version AND a.source=s.source AND a.status='open') vulnerable
+                         FROM software s WHERE name LIKE ? GROUP BY name,version,source ORDER BY vulnerable DESC, name LIMIT 2000""",
+                                         (f"%{like}%",))]
+            form = f'<form><input name=q value="{e(like)}" placeholder="filter by name"> <button>search</button></form>'
+            self._send(200, page("Software", form + table(["Name", "Version", "Source", "Hosts", "Open vulns"], rows)))
+
+        def vulns(self, db, q):
+            rows = [f'<tr><td class="{e(r["severity"])}">{e(r["severity"])} {r["cvss"] or ""}</td><td><a href="/vuln?id={urllib.parse.quote(r["id"])}">{e(r["id"])}</a></td>'
+                    f'<td>{e(r["summary"] or "")[:160]}</td><td class=n>{r["n"]}</td><td><small>{e(r["modified"] or "")[:19]}</small></td></tr>'
+                    for r in db.execute("""SELECT v.*,(SELECT COUNT(*) FROM alerts WHERE vuln_id=v.id AND status='open') n FROM vulns v
+                         ORDER BY modified DESC LIMIT 300""")]
+            self._send(200, page("Latest relevant advisories", table(["Severity", "ID", "Summary", "Affected installs", "Modified"], rows)))
+
+        def vuln(self, db, q):
+            v = db.execute("SELECT * FROM vulns WHERE id=?", (q.get("id", ""),)).fetchone()
+            if not v:
+                return self._send(404, page("Not found", ""))
+            al = db.execute(f"{ALERT_SQL} WHERE a.vuln_id=? ORDER BY a.status, h.hostname", (v["id"],)).fetchall()
+            link = f'<a href="{e(v["url"])}" rel="noreferrer">{e(v["url"])}</a>' if (v["url"] or "").startswith("http") else ""
+            self._send(200, page(v["id"], f'<p class="{e(v["severity"])}">{e(v["severity"])} {v["cvss"] or ""}</p><p>{e(v["summary"] or "")}</p>'
+                                 f'<p><small>aliases: {e(v["aliases"] or "-")} &middot; published {e(v["published"] or "")} &middot; modified {e(v["modified"] or "")}'
+                                 f' {"&middot; WITHDRAWN" if v["withdrawn"] else ""}</small><br>{link}</p>' + table(ALERT_HDR, alert_rows(al))))
+
+        def feeds(self, db, q):
+            rows = [f'<tr><td>{e(r["base"])}</td><td>{e(r["cursor"] or "")}</td><td>{e(r["last_run"] or "")}</td><td>{r["last_count"]}</td>'
+                    f'<td>{e(r["last_error"] or "ok")}</td></tr>' for r in db.execute("SELECT * FROM feed_state ORDER BY base")]
+            self._send(200, page("Vulnerability feed", '<form method=post action="/feeds/sync"><button>sync now</button></form>'
+                                 + table(["Ecosystem", "Stream cursor", "Last run", "Advisories", "Status"], rows)))
+
+        def api_alerts(self, db, q):
+            rows = db.execute(f"{ALERT_SQL} WHERE a.id>? ORDER BY a.id LIMIT 1000", (int(q.get("after", 0) or 0),)).fetchall()
+            self._send(200, json.dumps([dict(r) for r in rows]).encode(), "application/json")
+
+        def atom(self, db, q):
+            rows = db.execute(f"{ALERT_SQL} WHERE a.status='open' ORDER BY a.id DESC LIMIT 100").fetchall()
+            ent = "".join(
+                f"<entry><id>urn:ocspy:alert:{r['id']}</id><title>{e(r['severity'])}: {e(r['pkg'])} {e(r['version'])} on {e(r['hostname'])} - {e(r['vuln_id'])}</title>"
+                f"<updated>{e(r['first_seen'])}</updated><summary>{e(r['summary'] or '')} Fixed in: {e(r['fixed'] or 'n/a')}</summary></entry>" for r in rows)
+            xml = (f'<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom"><id>urn:ocspy:alerts</id>'
+                   f'<title>ocspy open alerts</title><updated>{store.now()}</updated>{ent}</feed>')
+            self._send(200, xml.encode(), "application/atom+xml")
+
+        # ------------------------------------------------------------ POST
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            if n > 64 << 20:
+                return self._send(413, b"too large", "text/plain")
+            body = self.rfile.read(n)
+            if self.path == "/api/inventory":
+                got = self.headers.get("Authorization", "")
+                if not token or not hmac.compare_digest(got, "Bearer " + token):
+                    return self._send(403, b"bad token", "text/plain")
+                try:
+                    rep = json.loads(body)
+                    if not rep["host"]["hostname"]:
+                        raise ValueError("hostname")
+                except (ValueError, KeyError, TypeError):
+                    return self._send(400, b"bad report", "text/plain")
+                db = dbfactory()
+                try:
+                    hid, new = store.ingest_inventory(db, rep)
+                    openn = db.execute("SELECT COUNT(*) FROM alerts WHERE host_id=? AND status='open'", (hid,)).fetchone()[0]
+                finally:
+                    db.close()
+                return self._send(200, json.dumps({"host_id": hid, "new_components": new, "open_alerts": openn}).encode(), "application/json")
+            if not self._auth():
+                return
+            origin = self.headers.get("Origin")           # CSRF: browsers always send Origin on cross-site POSTs
+            if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
+                return self._send(403, b"cross-origin", "text/plain")
+            form = {k: v[0] for k, v in urllib.parse.parse_qs(body.decode()).items()}
+            if self.path == "/alerts/ack":
+                db = dbfactory()
+                try:
+                    with db:
+                        db.execute("UPDATE alerts SET status='acked' WHERE id=? AND status='open'", (form.get("id"),))
+                finally:
+                    db.close()
+                return self._send(303, b"", "text/plain", [("Location", self.headers.get("Referer") or "/")])
+            if self.path == "/feeds/sync":
+                sync_event.set()
+                return self._send(303, b"", "text/plain", [("Location", "/feeds")])
+            self._send(404, b"not found", "text/plain")
+
+    return H
+
+
+def serve(cfg, dbfactory, sync_event):
+    host, _, port = cfg.get("server", {}).get("listen", "127.0.0.1:8080").rpartition(":")
+    srv = ThreadingHTTPServer((host or "127.0.0.1", int(port)), make_handler(cfg, dbfactory, sync_event))
+    return srv
