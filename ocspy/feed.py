@@ -24,8 +24,8 @@ MAX_STREAM = 3000          # advisories fetched per ecosystem per run (rest is p
 UA = {"User-Agent": "ocspy/0.1"}
 
 
-def _get(url, data=None, timeout=60):
-    req = urllib.request.Request(url, data=data, headers={**UA, **({"Content-Type": "application/json"} if data else {})})
+def _get(url, data=None, timeout=60, headers=None):
+    req = urllib.request.Request(url, data=data, headers={**UA, **(headers or {}), **({"Content-Type": "application/json"} if data else {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
@@ -128,13 +128,13 @@ def needs_sync(conn):
     for r in conn.execute("SELECT base,wanted FROM feed_state"):
         known[r["base"]] = set(json.loads(r["wanted"] or "[]"))
     return any(r[0] not in known.get(r[0].split(":")[0], ()) for r in
-               conn.execute("SELECT DISTINCT eco FROM software WHERE eco IS NOT NULL"))
+               conn.execute("SELECT DISTINCT eco FROM software WHERE eco IS NOT NULL AND eco!='cpe'"))
 
 
-def sync(conn, log=print):
+def sync(conn, log=print, cfg=None):
     """One full cycle over every ecosystem in use. Safe to call repeatedly."""
     groups = {}
-    for r in conn.execute("SELECT DISTINCT eco FROM software WHERE eco IS NOT NULL"):
+    for r in conn.execute("SELECT DISTINCT eco FROM software WHERE eco IS NOT NULL AND eco!='cpe'"):
         groups.setdefault(r[0].split(":")[0], set()).add(r[0])
     total = 0
     for base, ecos in sorted(groups.items()):
@@ -164,4 +164,8 @@ def sync(conn, log=print):
                  store.now(), err, count))
         log(f"{base}: {count} relevant advisories processed" + (f" (error: {err})" if err else ""))
         total += count
+    nvd_cfg = (cfg or {}).get("nvd", {})
+    if nvd_cfg.get("enabled", True) and conn.execute("SELECT 1 FROM software WHERE source='win' LIMIT 1").fetchone():
+        from . import nvd
+        total += nvd.sync(conn, nvd_cfg, log)
     return total

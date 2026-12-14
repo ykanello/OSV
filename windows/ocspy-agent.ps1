@@ -6,7 +6,7 @@
 param([string]$Server, [string]$Token = $env:OCSPY_TOKEN, [string[]]$Scan = @(), [switch]$DryRun)
 $ErrorActionPreference = 'SilentlyContinue'
 $pk = New-Object System.Collections.Generic.List[object]
-function Add-Pkg($n, $v, $src, $loc = '') { if ($n -and $v) { $pk.Add([ordered]@{name = "$n"; version = "$v"; source = $src; location = $loc }) } }
+function Add-Pkg($n, $v, $src, $loc = '', $pub = '') { if ($n -and $v) { $pk.Add([ordered]@{name = "$n"; version = "$v"; source = $src; location = $loc; publisher = "$pub" }) } }
 
 # Installed programs (machine 64/32-bit + current user), skipping hidden system components and updates
 $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -14,7 +14,7 @@ $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
 foreach ($p in Get-ItemProperty $keys) {
   if ($p.SystemComponent -eq 1 -or $p.ParentKeyName) { continue }
-  Add-Pkg $p.DisplayName $p.DisplayVersion 'win'
+  Add-Pkg $p.DisplayName $p.DisplayVersion 'win' '' $p.Publisher
 }
 
 # Python / npm globals if present

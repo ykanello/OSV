@@ -17,3 +17,7 @@ webhooks = []                    # Slack / Mattermost / Discord / generic JSON e
 # [notify.smtp]
 # host = "smtp.example.com"; port = 587; starttls = true
 # user = "..."; password = "..."; from = "ocspy@example.com"; to = ["secops@example.com"]
+
+[nvd]                            # CVE matching for Windows programs
+enabled = true
+api_key = ""                     # free key from nvd.nist.gov raises the rate limit 10x

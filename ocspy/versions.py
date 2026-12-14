@@ -289,6 +289,8 @@ def _eval_events(cmpf, version, events):
 
 def is_affected(eco, version, ranges, versions):
     """Is `version` affected? Returns (bool, fixed_version_or_None)."""
+    if eco == "cpe":
+        return cpe_affected(version, ranges or [])
     cmpf = get_cmp(eco)
     hit = version in (versions or [])
     fixed = None
@@ -304,4 +306,27 @@ def is_affected(eco, version, ranges, versions):
             hit = True
         if fx and (fixed is None or cmpf(fx, fixed) < 0):
             fixed = fx
+    return hit, (fixed if hit else None)
+
+
+def cpe_affected(version, matches):
+    """NVD cpeMatch entries stored as dicts: {exact, si, se, ei, ee}. Returns (affected, fixed)."""
+    hit, fixed = False, None
+    for m in matches:
+        if m.get("exact") is not None:
+            ok = generic_cmp(version, m["exact"]) == 0
+        else:
+            ok = True
+            if m.get("si") and generic_cmp(version, m["si"]) < 0:
+                ok = False
+            if m.get("se") and generic_cmp(version, m["se"]) <= 0:
+                ok = False
+            if m.get("ei") and generic_cmp(version, m["ei"]) > 0:
+                ok = False
+            if m.get("ee") and generic_cmp(version, m["ee"]) >= 0:
+                ok = False
+        if ok:
+            hit = True
+            if m.get("ee") and (fixed is None or generic_cmp(m["ee"], fixed) < 0):
+                fixed = m["ee"]
     return hit, (fixed if hit else None)

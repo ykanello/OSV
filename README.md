@@ -49,9 +49,16 @@ and source version, which is how those distros publish advisories.
 ## Windows
 * `windows/ocspy-agent.ps1` (PowerShell 5.1+, no Python needed) or `agent.py` on Windows (reads the registry via `winreg`).
   Both report installed programs (HKLM 64/32-bit + HKCU), global pip/npm, and `-Scan`/`--scan` directories.
-* **Matching limit:** OSV has no ecosystem for Windows applications, so Windows programs (source `win`) are *inventoried
-  but not matched* (the UI marks them "not matchable"). Python/npm libraries on Windows are matched normally.
-  Matching Windows apps needs CPE/NVD data - a separate, noisier feed that is not implemented.
+* **Matching (NVD/CPE):** OSV has no Windows-application ecosystem, so Windows programs are matched against the
+  NVD CVE API 2.0 through a CPE map: program name + publisher -> `vendor:product`.
+  1. A small built-in map (7-Zip, Chrome, Firefox, VLC, PuTTY, Notepad++, ...) and conservative auto-mapping via the
+     NVD CPE dictionary (accepted only if product name equals the program name *and* the vendor appears in the publisher).
+  2. Everything else shows under **Windows mapping** (`/cpe`) - type the CPE vendor/product once; it applies to all hosts
+     and triggers a fetch of that product's CVEs. Unmapped programs are inventoried but never alert.
+  3. Per mapped product: back-fill via `virtualMatchString`, then follow the `lastModified` change stream.
+  NVD allows 5 requests/30 s without a key; set `[nvd] api_key` for 10x. Disable with `[nvd] enabled = false`.
+  Limitations: CPE data is coarse (version ranges only, AND-configurations' OS half is ignored -> possible false
+  positives), vendor/product naming is irregular (hence the manual map), and Windows itself/OS patches (KBs) are not covered.
 * The Windows collectors have **not been run on a real Windows machine** (none available when written) - try `-DryRun` first.
 
 ## systemd (Linux)

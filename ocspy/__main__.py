@@ -32,7 +32,7 @@ def main():
     dbpath = cfg.get("server", {}).get("db", "ocspy.db")
     conn = store.connect(dbpath)
     if a.cmd == "sync":
-        feed.sync(conn, log)
+        feed.sync(conn, log, cfg)
         notify.run(conn, cfg, log)
         return
     if a.cmd == "notify":
@@ -49,7 +49,7 @@ def main():
             if ev.is_set() or time.time() - last >= interval or feed.needs_sync(c):
                 ev.clear()
                 try:
-                    feed.sync(c, log)
+                    feed.sync(c, log, cfg)
                 except Exception as e:
                     log(f"sync error: {e}")
                 last = time.time()

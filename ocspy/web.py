@@ -2,10 +2,12 @@
 import base64
 import hmac
 import json
+import re
 import urllib.parse
 from html import escape as e
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import cpe as C
 from . import store
 
 CSS = """body{font:14px/1.4 system-ui,sans-serif;margin:0 auto;max-width:1100px;padding:0 1em;color:#222}
@@ -19,7 +21,7 @@ SEV_SQL = "CASE v.severity WHEN 'CRITICAL' THEN 4 WHEN 'HIGH' THEN 3 WHEN 'MEDIU
 def page(title, body):
     nav = " ".join(f'<a href="{u}">{t}</a>' for u, t in
                    [("/", "Dashboard"), ("/alerts", "Alerts"), ("/hosts", "Hosts"), ("/software", "Software"),
-                    ("/vulns", "Vulnerabilities"), ("/feeds", "Feed status")])
+                    ("/vulns", "Vulnerabilities"), ("/cpe", "Windows mapping"), ("/feeds", "Feed status")])
     return (f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
             f"<title>{e(title)} - ocspy</title><style>{CSS}</style><nav><h2>ocspy</h2>{nav}</nav><h3>{e(title)}</h3>{body}").encode()
 
@@ -94,7 +96,7 @@ def make_handler(cfg, dbfactory, sync_event):
             db = dbfactory()
             try:
                 fn = {"/": self.dashboard, "/alerts": self.alerts, "/hosts": self.hosts, "/host": self.host,
-                      "/software": self.software, "/vulns": self.vulns, "/vuln": self.vuln, "/feeds": self.feeds,
+                      "/software": self.software, "/vulns": self.vulns, "/vuln": self.vuln, "/feeds": self.feeds, "/cpe": self.cpe,
                       "/api/alerts": self.api_alerts, "/alerts.atom": self.atom}.get(u.path)
                 if not fn:
                     return self._send(404, page("Not found", "<p>no such page</p>"))
@@ -184,6 +186,22 @@ def make_handler(cfg, dbfactory, sync_event):
             self._send(200, page("Vulnerability feed", '<form method=post action="/feeds/sync"><button>sync now</button></form>'
                                  + table(["Ecosystem", "Stream cursor", "Last run", "Advisories", "Status"], rows)))
 
+        def cpe(self, db, q):
+            un = db.execute("""SELECT name,publisher,COUNT(DISTINCT host_id) hosts FROM software
+                               WHERE source='win' AND eco IS NULL GROUP BY name,publisher ORDER BY hosts DESC, name LIMIT 300""").fetchall()
+            rows = [f'<tr><td>{e(r["name"])}</td><td>{e(r["publisher"] or "")}</td><td class=n>{r["hosts"]}</td><td>'
+                    f'<form method=post action="/cpe/map"><input type=hidden name=name value="{e(r["name"])}">'
+                    f'<input type=hidden name=publisher value="{e(r["publisher"] or "")}">'
+                    f'<input name=vendor size=14 placeholder=vendor required> : <input name=product size=18 placeholder=product required> '
+                    f'<button>map</button></form></td></tr>' for r in un]
+            mp = [f'<tr><td>{e(r["pattern"])}</td><td>{e(r["vendor"])}:{e(r["product"])}</td><td>{e(r["source"])}</td></tr>'
+                  for r in db.execute("SELECT * FROM cpe_map ORDER BY source DESC, vendor")]
+            self._send(200, page("Windows program -> CPE mapping",
+                "<p>Windows programs can only be checked against NVD once they are mapped to a CPE <code>vendor:product</code> "
+                "(look it up at <code>nvd.nist.gov/products/cpe/search</code>). Unmapped programs are inventoried but never alert.</p>"
+                "<h4>Unmapped programs</h4>" + table(["Program", "Publisher", "Hosts", "CPE vendor : product"], rows)
+                + "<h4>Mappings</h4>" + table(["Name pattern (normalised)", "CPE", "Source"], mp)))
+
         def api_alerts(self, db, q):
             rows = db.execute(f"{ALERT_SQL} WHERE a.id>? ORDER BY a.id LIMIT 1000", (int(q.get("after", 0) or 0),)).fetchall()
             self._send(200, json.dumps([dict(r) for r in rows]).encode(), "application/json")
@@ -234,6 +252,20 @@ def make_handler(cfg, dbfactory, sync_event):
                 finally:
                     db.close()
                 return self._send(303, b"", "text/plain", [("Location", self.headers.get("Referer") or "/")])
+            if self.path == "/cpe/map":
+                v, p, n = (form.get(k, "").strip().lower() for k in ("vendor", "product", "name"))
+                norm = C.normalise(form.get("name", ""))
+                if v and p and norm and ":" not in v + p:
+                    db = dbfactory()
+                    try:
+                        with db:
+                            db.execute("INSERT OR IGNORE INTO cpe_map(pattern,publisher,vendor,product,source) VALUES(?,NULL,?,?, 'user')",
+                                       ("^" + re.escape(norm) + "$", v, p))
+                        store.reresolve_windows(db)
+                    finally:
+                        db.close()
+                    sync_event.set()      # fetch that product's CVEs now
+                return self._send(303, b"", "text/plain", [("Location", "/cpe")])
             if self.path == "/feeds/sync":
                 sync_event.set()
                 return self._send(303, b"", "text/plain", [("Location", "/feeds")])

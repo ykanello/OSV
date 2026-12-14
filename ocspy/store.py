@@ -5,6 +5,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 
+from . import cpe as C
 from . import versions as V
 
 SCHEMA = """
@@ -15,7 +16,7 @@ CREATE TABLE IF NOT EXISTS hosts(
 CREATE TABLE IF NOT EXISTS software(
   id INTEGER PRIMARY KEY, host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
   name TEXT NOT NULL, version TEXT NOT NULL, source TEXT NOT NULL, location TEXT NOT NULL DEFAULT '',
-  src_name TEXT, src_version TEXT, eco TEXT, match_name TEXT, first_seen TEXT,
+  src_name TEXT, src_version TEXT, eco TEXT, match_name TEXT, first_seen TEXT, publisher TEXT,
   UNIQUE(host_id,name,version,source,location));
 CREATE INDEX IF NOT EXISTS software_match ON software(eco, match_name);
 CREATE INDEX IF NOT EXISTS software_name ON software(name);
@@ -36,6 +37,10 @@ CREATE TABLE IF NOT EXISTS alerts(
 CREATE INDEX IF NOT EXISTS alerts_status ON alerts(status, id);
 CREATE TABLE IF NOT EXISTS feed_state(
   base TEXT PRIMARY KEY, cursor TEXT, wanted TEXT, last_run TEXT, last_error TEXT, last_count INTEGER);
+CREATE TABLE IF NOT EXISTS cpe_map(
+  id INTEGER PRIMARY KEY, pattern TEXT NOT NULL, publisher TEXT, vendor TEXT NOT NULL, product TEXT NOT NULL,
+  source TEXT NOT NULL, UNIQUE(pattern,vendor,product));
+CREATE TABLE IF NOT EXISTS cpe_tried(norm TEXT PRIMARY KEY, tried TEXT);
 CREATE TABLE IF NOT EXISTS tracked(eco TEXT, package TEXT, synced TEXT, PRIMARY KEY(eco, package));
 """
 
@@ -55,6 +60,9 @@ def connect(path):
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
+    if "publisher" not in {r[1] for r in conn.execute("PRAGMA table_info(software)")}:   # upgrade older DBs
+        conn.execute("ALTER TABLE software ADD COLUMN publisher TEXT")
+    C.seed(conn)
     return conn
 
 
@@ -87,6 +95,15 @@ def norm_name(eco, name):
     if (eco or "").startswith("PyPI"):
         return re.sub(r"[-_.]+", "-", name).lower()
     return name
+
+
+def derive(p, host_eco, rules):
+    """(eco, match_name) for one reported package. Windows programs resolve through the CPE map."""
+    if p["source"] == "win":
+        hit = C.resolve(rules, p["name"], p.get("publisher"))
+        return ("cpe", f"{hit[0]}:{hit[1]}") if hit else (None, p["name"])
+    eco = sw_eco(p["source"], host_eco)
+    return eco, norm_name(eco, p.get("src_name") or p["name"])
 
 
 def sw_eco(source, host_eco):
@@ -176,6 +193,7 @@ def ingest_inventory(conn, rep):
             {**{k: h.get(k) for k in ("hostname", "os_id", "os_version", "os_pretty", "kernel", "arch", "ip", "cpus", "mem_mb")},
              "eco": host_eco, "ts": ts})
         host_id = conn.execute("SELECT id FROM hosts WHERE hostname=?", (h["hostname"],)).fetchone()["id"]
+        rules = C.load_rules(conn)
         incoming = {}
         for p in rep.get("packages", []):
             if not p.get("name") or not p.get("version"):
@@ -188,19 +206,18 @@ def ingest_inventory(conn, rep):
                 conn.execute("DELETE FROM software WHERE id=?", (sid,))
         new_ids = []
         for k, p in incoming.items():
-            eco = sw_eco(p["source"], host_eco)
-            src = p.get("src_name") or p["name"]
-            mname = norm_name(eco, src)
-            if k in have:   # refresh derived columns (e.g. host OS upgraded)
-                conn.execute("UPDATE software SET eco=?,match_name=?,src_name=?,src_version=? WHERE id=?",
-                             (eco, mname, p.get("src_name"), p.get("src_version"), have[k]))
-                continue
-            cur = conn.execute(
-                """INSERT INTO software(host_id,name,version,source,location,src_name,src_version,eco,match_name,first_seen)
-                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                (host_id, p["name"], p["version"], p["source"], k[3], p.get("src_name"), p.get("src_version"), eco, mname, ts))
-            new_ids.append(cur.lastrowid)
-            if p["source"] in LANG_ECO:
+            eco, mname = derive(p, host_eco, rules)
+            if k in have:   # refresh derived columns (e.g. host OS upgraded, new CPE mapping)
+                conn.execute("UPDATE software SET eco=?,match_name=?,src_name=?,src_version=?,publisher=? WHERE id=?",
+                             (eco, mname, p.get("src_name"), p.get("src_version"), p.get("publisher"), have[k]))
+            else:
+                cur = conn.execute(
+                    """INSERT INTO software(host_id,name,version,source,location,src_name,src_version,eco,match_name,first_seen,publisher)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (host_id, p["name"], p["version"], p["source"], k[3], p.get("src_name"), p.get("src_version"), eco, mname, ts,
+                     p.get("publisher")))
+                new_ids.append(cur.lastrowid)
+            if eco in ("PyPI", "npm", "cpe"):
                 conn.execute("INSERT OR IGNORE INTO tracked(eco,package) VALUES(?,?)", (eco, mname))
         # alerts whose software vanished (upgraded/removed) are resolved
         conn.execute(
@@ -270,3 +287,15 @@ def refresh_vuln_alerts(conn, vid, withdrawn=False):
         if (al["host_id"], al["pkg"], al["version"], al["source"], al["location"]) not in hits:
             conn.execute("UPDATE alerts SET status='resolved',resolved_at=?,resolved_why=? WHERE id=?",
                          (now(), "advisory withdrawn" if withdrawn else "advisory changed", al["id"]))
+
+
+def reresolve_windows(conn):
+    """Re-apply the CPE map to already-inventoried Windows programs (after a mapping was added)."""
+    with conn:
+        rules = C.load_rules(conn)
+        for r in conn.execute("SELECT id,name,publisher,eco FROM software WHERE source='win'").fetchall():
+            eco, m = derive({"source": "win", "name": r["name"], "publisher": r["publisher"]}, None, rules)
+            conn.execute("UPDATE software SET eco=?,match_name=? WHERE id=?", (eco, m, r["id"]))
+            if eco:
+                conn.execute("INSERT OR IGNORE INTO tracked(eco,package) VALUES(?,?)", (eco, m))
+        match_software(conn, conn.execute("SELECT * FROM software WHERE source='win' AND eco='cpe'").fetchall())

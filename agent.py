@@ -162,8 +162,12 @@ def pk_windows():
                 ver = winreg.QueryValueEx(sub, "DisplayVersion")[0]
             except OSError:
                 continue
+            try:
+                pub = str(winreg.QueryValueEx(sub, "Publisher")[0])
+            except OSError:
+                pub = ""
             if name and ver:
-                out.append({"name": str(name), "version": str(ver), "source": "win"})
+                out.append({"name": str(name), "version": str(ver), "source": "win", "publisher": pub})
     return out
 
 
