@@ -40,6 +40,29 @@ def os_release():
     return d
 
 
+def machine_id():
+    """Stable id of this machine, hashed so the raw /etc/machine-id (which systemd asks to keep private) is never sent.
+    The server uses it to keep one entry per machine when the hostname changes."""
+    raw = ""
+    if platform.system() == "Windows":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0,
+                                winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+                raw = winreg.QueryValueEx(k, "MachineGuid")[0]
+        except (ImportError, OSError):
+            pass
+    else:
+        for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+            try:
+                raw = open(path).read().strip()
+            except OSError:
+                continue
+            if raw:
+                break
+    return hashlib.sha256(("ocspy:" + raw).encode()).hexdigest() if raw else ""
+
+
 def host_info():
     osr = os_release()
     if platform.system() == "Windows":
@@ -53,7 +76,7 @@ def host_info():
     return {"hostname": socket.getfqdn() or platform.node(), "os_id": osr.get("ID", platform.system().lower()),
             "os_version": osr.get("VERSION_ID", ""), "os_pretty": osr.get("PRETTY_NAME", platform.platform()),
             "kernel": platform.release(), "arch": platform.machine(), "ip": ip[0] if ip else "",
-            "cpus": os.cpu_count(), "mem_mb": mem}
+            "cpus": os.cpu_count(), "mem_mb": mem, "machine_id": machine_id()}
 
 
 def pk_dpkg():

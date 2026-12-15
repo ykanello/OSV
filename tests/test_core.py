@@ -78,6 +78,46 @@ class Flow(unittest.TestCase):
         self.assertEqual(store.cvss3_score("CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"), 5.5)
         self.assertEqual(store.cvss3_score("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"), 6.1)
 
+    def hosts(self):
+        return [r["hostname"] for r in self.db.execute("SELECT hostname FROM hosts ORDER BY hostname")]
+
+    def with_host(self, name, **extra):
+        r = rep(name, self.pkgs("3.0.11-1~deb12u2"))
+        r["host"] = {**r["host"], "ip": "192.168.1.64", "arch": "aarch64", "kernel": "4.4", "cpus": 4, "mem_mb": 3924, **extra}
+        return r
+
+    def test_renamed_machine_keeps_one_entry_by_machine_id(self):
+        a, _ = store.ingest_inventory(self.db, self.with_host("localhost", machine_id="abc"))
+        b, _ = store.ingest_inventory(self.db, self.with_host("renegade", machine_id="abc"))
+        self.assertEqual(a, b)
+        self.assertEqual(self.hosts(), ["renegade"])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM software").fetchone()[0], 2)
+
+    def test_old_agent_rows_of_a_renamed_machine_are_removed(self):
+        store.ingest_inventory(self.db, self.with_host("localhost"))
+        store.ingest_inventory(self.db, self.with_host("renegade"))        # no machine_id: same ip/hardware/kernel -> old entry deleted
+        self.assertEqual(self.hosts(), ["renegade"])
+        store.ingest_inventory(self.db, self.with_host("renegade", machine_id="abc"))     # agent upgraded: id attached, still one row
+        self.assertEqual(self.hosts(), ["renegade"])
+        self.assertEqual(self.db.execute("SELECT machine_id FROM hosts").fetchone()[0], "abc")
+
+    def test_different_machines_are_not_merged(self):
+        store.ingest_inventory(self.db, self.with_host("a", machine_id="1"))
+        store.ingest_inventory(self.db, self.with_host("b", machine_id="2"))
+        store.ingest_inventory(self.db, {**self.with_host("c"), "host": {**self.with_host("c")["host"], "ip": "192.168.1.9"}})
+        store.ingest_inventory(self.db, self.with_host("d", mem_mb=1000, ip="192.168.1.64"))
+        self.assertEqual(self.hosts(), ["a", "b", "c", "d"])
+
+    def test_delete_host_removes_software_and_alerts(self):
+        hid, _ = store.ingest_inventory(self.db, self.with_host("web1"))
+        with self.db:
+            store.upsert_vuln(self.db, VULN, store.make_filter(self.db))
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertTrue(store.delete_host(self.db, hid))
+        self.assertFalse(store.delete_host(self.db, hid))
+        for t in ("hosts", "software", "alerts"):
+            self.assertEqual(self.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0], 0, t)
+
     def test_inventory_then_vuln_then_fix(self):
         store.ingest_inventory(self.db, rep("web1", self.pkgs("3.0.11-1~deb12u2")))
         self.assertEqual(len(self.alerts()), 0)
