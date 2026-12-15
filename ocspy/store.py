@@ -12,7 +12,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS hosts(
   id INTEGER PRIMARY KEY, hostname TEXT UNIQUE NOT NULL, os_id TEXT, os_version TEXT, os_pretty TEXT,
   kernel TEXT, arch TEXT, ip TEXT, cpus INTEGER, mem_mb INTEGER, ecosystem TEXT,
-  first_seen TEXT, last_seen TEXT);
+  first_seen TEXT, last_seen TEXT, machine_id TEXT);
 CREATE TABLE IF NOT EXISTS software(
   id INTEGER PRIMARY KEY, host_id INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
   name TEXT NOT NULL, version TEXT NOT NULL, source TEXT NOT NULL, location TEXT NOT NULL DEFAULT '',
@@ -62,6 +62,9 @@ def connect(path):
     conn.executescript(SCHEMA)
     if "publisher" not in {r[1] for r in conn.execute("PRAGMA table_info(software)")}:   # upgrade older DBs
         conn.execute("ALTER TABLE software ADD COLUMN publisher TEXT")
+    if "machine_id" not in {r[1] for r in conn.execute("PRAGMA table_info(hosts)")}:      # upgrade older DBs
+        conn.execute("ALTER TABLE hosts ADD COLUMN machine_id TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS hosts_machine_id ON hosts(machine_id)")
     C.seed(conn)
     return conn
 
@@ -180,19 +183,58 @@ def match_software(conn, rows):
     return n
 
 
+HOST_FIELDS = ("hostname", "os_id", "os_version", "os_pretty", "kernel", "arch", "ip", "cpus", "mem_mb")
+
+
+def resolve_host(conn, h, host_eco, ts):
+    """Find or create the row for the reporting machine and delete stale duplicates of it.
+
+    Identity, in order: the agent's machine_id (a hash, survives renames); else the hostname.
+    A machine that reports under a new name is the same row, renamed. Rows from older agents
+    (no machine_id) that describe the same machine (same ip, arch, OS, kernel, cpus, memory) under
+    another name are deleted, with their software and alerts: that is the renamed host's old entry."""
+    vals = {**{k: h.get(k) for k in HOST_FIELDS}, "eco": host_eco, "ts": ts, "mid": h.get("machine_id") or None}
+    row = None
+    if vals["mid"]:
+        row = conn.execute("SELECT id FROM hosts WHERE machine_id=? ORDER BY last_seen DESC", (vals["mid"],)).fetchone()
+    if not row:
+        row = conn.execute("SELECT id FROM hosts WHERE hostname=?", (vals["hostname"],)).fetchone()
+    if row:
+        # free the name if another row holds it (it is a duplicate of this machine)
+        conn.execute("DELETE FROM hosts WHERE hostname=? AND id!=?", (vals["hostname"], row["id"]))
+        conn.execute(
+            """UPDATE hosts SET hostname=:hostname,os_id=:os_id,os_version=:os_version,os_pretty=:os_pretty,kernel=:kernel,
+                 arch=:arch,ip=:ip,cpus=:cpus,mem_mb=:mem_mb,ecosystem=:eco,last_seen=:ts,
+                 machine_id=COALESCE(:mid,machine_id) WHERE id=:id""", {**vals, "id": row["id"]})
+        host_id = row["id"]
+    else:
+        host_id = conn.execute(
+            """INSERT INTO hosts(hostname,os_id,os_version,os_pretty,kernel,arch,ip,cpus,mem_mb,ecosystem,first_seen,last_seen,machine_id)
+               VALUES(:hostname,:os_id,:os_version,:os_pretty,:kernel,:arch,:ip,:cpus,:mem_mb,:eco,:ts,:ts,:mid)""", vals).lastrowid
+    if vals["mid"]:
+        conn.execute("DELETE FROM hosts WHERE machine_id=? AND id!=?", (vals["mid"], host_id))
+    if vals["ip"]:
+        conn.execute(
+            """DELETE FROM hosts WHERE id!=? AND machine_id IS NULL AND hostname!=? AND ip=? AND IFNULL(arch,'')=IFNULL(?,'')
+                 AND IFNULL(os_id,'')=IFNULL(?,'') AND IFNULL(os_version,'')=IFNULL(?,'') AND IFNULL(kernel,'')=IFNULL(?,'')
+                 AND IFNULL(cpus,-1)=IFNULL(?,-1) AND IFNULL(mem_mb,-1)=IFNULL(?,-1)""",
+            (host_id, vals["hostname"], vals["ip"], vals["arch"], vals["os_id"], vals["os_version"], vals["kernel"], vals["cpus"],
+             vals["mem_mb"]))
+    return host_id
+
+
+def delete_host(conn, host_id):
+    """Delete a host with its software and alerts (foreign keys cascade). Returns True if it existed."""
+    with conn:
+        return conn.execute("DELETE FROM hosts WHERE id=?", (host_id,)).rowcount > 0
+
+
 def ingest_inventory(conn, rep):
     h = rep["host"]
     host_eco = host_ecosystem(h)
     ts = now()
     with conn:
-        conn.execute(
-            """INSERT INTO hosts(hostname,os_id,os_version,os_pretty,kernel,arch,ip,cpus,mem_mb,ecosystem,first_seen,last_seen)
-               VALUES(:hostname,:os_id,:os_version,:os_pretty,:kernel,:arch,:ip,:cpus,:mem_mb,:eco,:ts,:ts)
-               ON CONFLICT(hostname) DO UPDATE SET os_id=:os_id,os_version=:os_version,os_pretty=:os_pretty,
-                 kernel=:kernel,arch=:arch,ip=:ip,cpus=:cpus,mem_mb=:mem_mb,ecosystem=:eco,last_seen=:ts""",
-            {**{k: h.get(k) for k in ("hostname", "os_id", "os_version", "os_pretty", "kernel", "arch", "ip", "cpus", "mem_mb")},
-             "eco": host_eco, "ts": ts})
-        host_id = conn.execute("SELECT id FROM hosts WHERE hostname=?", (h["hostname"],)).fetchone()["id"]
+        host_id = resolve_host(conn, h, host_eco, ts)
         rules = C.load_rules(conn)
         incoming = {}
         for p in rep.get("packages", []):

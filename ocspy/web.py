@@ -96,7 +96,7 @@ def make_handler(cfg, dbfactory, sync_event):
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             db = dbfactory()
             try:
-                fn = {"/": self.dashboard, "/alerts": self.alerts, "/hosts": self.hosts, "/host": self.host,
+                fn = {"/": self.dashboard, "/alerts": self.alerts, "/hosts": self.hosts, "/host": self.host, "/host/delete": self.host_delete,
                       "/software": self.software, "/vulns": self.vulns, "/vuln": self.vuln, "/feeds": self.feeds, "/cpe": self.cpe,
                       "/api/alerts": self.api_alerts, "/alerts.atom": self.atom}.get(u.path)
                 if not fn:
@@ -143,8 +143,20 @@ def make_handler(cfg, dbfactory, sync_event):
             info = (f"<p>{e(h['os_pretty'] or '')} &middot; kernel {e(h['kernel'] or '')} &middot; {e(h['arch'] or '')} &middot; {h['cpus']} cpu &middot; "
                     f"{h['mem_mb']} MB &middot; {e(h['ip'] or '')}<br><small>advisory ecosystem: {e(h['ecosystem'] or 'unknown - OS not supported for matching')}"
                     f" &middot; last seen {e(h['last_seen'])}</small></p>")
+            info += f'<p><a href="/host/delete?id={h["id"]}">Delete this host</a></p>'
             self._send(200, page(h["hostname"], info + "<h4>Vulnerable components</h4>" + table(ALERT_HDR, alert_rows(al))
                                  + "<h4>Installed software</h4>" + table(["Name", "Version", "Source", "Location", ""], sw)))
+
+        def host_delete(self, db, q):
+            h = db.execute("SELECT * FROM hosts WHERE id=?", (q.get("id", 0),)).fetchone()
+            if not h:
+                return self._send(404, page("Not found", ""))
+            n = db.execute("SELECT COUNT(*) FROM software WHERE host_id=?", (h["id"],)).fetchone()[0]
+            self._send(200, page("Delete " + h["hostname"], (
+                f"<p>Delete host <b>{e(h['hostname'])}</b> ({e(h['ip'] or '')}) with its {n} components and all its alerts? "
+                f"This cannot be undone. If its agent is still running, the host reappears at its next report.</p>"
+                f'<form method=post action=/hosts/delete><input type=hidden name=id value="{h["id"]}">'
+                f'<button>Yes, delete</button></form> <a href="/host?id={h["id"]}">Cancel</a>')))
 
         def software(self, db, q):
             name, like = q.get("name"), q.get("q", "")
@@ -253,6 +265,16 @@ def make_handler(cfg, dbfactory, sync_event):
                 finally:
                     db.close()
                 return self._send(303, b"", "text/plain", [("Location", self.headers.get("Referer") or "/")])
+            if self.path == "/hosts/delete":
+                db = dbfactory()
+                try:
+                    try:
+                        store.delete_host(db, int(form.get("id", "")))
+                    except ValueError:
+                        pass
+                finally:
+                    db.close()
+                return self._send(303, b"", "text/plain", [("Location", "/hosts")])
             if self.path == "/cpe/map":
                 v, p, n = (form.get(k, "").strip().lower() for k in ("vendor", "product", "name"))
                 norm = C.normalise(form.get("name", ""))

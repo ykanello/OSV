@@ -78,6 +78,13 @@ and source version, which is how those distros publish advisories.
 5. New open alerts are pushed as one digest per cycle to webhook / SMTP / command. UI also has
    `/alerts.atom` and `/api/alerts?after=<id>` (JSON) for pulling.
 
+## Hosts: renames and deleting
+Agents send a hashed machine id (`/etc/machine-id`, or the Windows `MachineGuid`; the raw value never leaves the host), so a machine
+that changes its hostname stays one entry: the row is renamed and any duplicate with the same id is deleted. Entries from older agents
+(no id) that match the reporting host's IP, arch, OS, kernel, CPU count and memory under another name are deleted too.
+A host can also be removed by hand: **Hosts -> host -> Delete this host** (deletes its components and alerts; it reappears at the
+next report if its agent still runs).
+
 ## Limits (be aware)
 * Distro advisories only exist for *supported* releases; an EOL OS shows inventory but no alerts (host page says so).
 * Vendor-patched backports are handled correctly only because distro advisories use distro versions.
