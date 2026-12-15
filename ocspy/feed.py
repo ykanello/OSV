@@ -97,8 +97,8 @@ def stream(conn, base, cursor, log):
 
 
 def backfill_tracked(conn, log, limit=200):
-    """Pull current advisories for newly seen language packages via api.osv.dev."""
-    rows = conn.execute("SELECT eco,package FROM tracked WHERE synced IS NULL LIMIT ?", (limit,)).fetchall()
+    """Pull current advisories for newly seen language packages via api.osv.dev (cpe products are back-filled by nvd.sync)."""
+    rows = conn.execute("SELECT eco,package FROM tracked WHERE synced IS NULL AND eco!='cpe' LIMIT ?", (limit,)).fetchall()
     n = 0
     for r in rows:
         try:

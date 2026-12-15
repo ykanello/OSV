@@ -7,6 +7,7 @@ lastModified change stream.
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 
@@ -24,7 +25,8 @@ def _call(path, params, key, delay):
     if wait > 0:
         time.sleep(wait)
     _last[0] = time.time()
-    url = BASE + path + "?" + urllib.parse.urlencode(params, safe=":*\\")
+    # a CPE escape (notepad\+\+) must go out as %5C: NVD answers 400 to a raw backslash
+    url = BASE + path + "?" + urllib.parse.urlencode(params, safe=":*")
     return json.loads(feed._get(url, timeout=120, headers={"apiKey": key} if key else None))
 
 
@@ -169,11 +171,17 @@ def sync(conn, cfg, log=print):
         # 1. back-fill products we have not looked up yet
         for r in conn.execute("SELECT package FROM tracked WHERE eco='cpe' AND synced IS NULL LIMIT 15").fetchall():
             vendor, _, product = r["package"].partition(":")
-            for res in _pages("cves/2.0", {"virtualMatchString": f"cpe:2.3:a:{C.escape(vendor)}:{C.escape(product)}"}, key, delay):
-                rel = store.make_filter(conn)
-                for v in res.get("vulnerabilities", []):
-                    with conn:
-                        count += upsert_cve(conn, v["cve"], rel)
+            try:
+                for res in _pages("cves/2.0", {"virtualMatchString": f"cpe:2.3:a:{C.escape(vendor)}:{C.escape(product)}"}, key, delay):
+                    rel = store.make_filter(conn)
+                    for v in res.get("vulnerabilities", []):
+                        with conn:
+                            count += upsert_cve(conn, v["cve"], rel)
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 408, 429) or e.code >= 500:
+                    raise              # rate limit / outage: stop here, the whole cycle is retried later
+                log(f"NVD: back-fill of {r['package']} failed ({e}); continuing with the others")
+                continue               # rejected for this product only: it stays unsynced, but must not block the rest
             with conn:
                 conn.execute("UPDATE tracked SET synced=? WHERE eco='cpe' AND package=?", (store.now(), r["package"]))
         # 2. change stream
