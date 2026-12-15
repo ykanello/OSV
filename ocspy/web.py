@@ -4,22 +4,20 @@ import hmac
 import json
 import re
 import urllib.parse
+from datetime import datetime, timezone
 from html import escape as e
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import cpe as C
-from . import store, tlsutil
-
-# Grafana palette: red / orange / yellow / blue, neutral gray for unknown, Grafana primary blue for links.
-SEV_COLOR = {"CRITICAL": "#F2495C", "HIGH": "#FF9830", "MEDIUM": "#FADE2A", "LOW": "#5794F2", "UNKNOWN": "#9FA7B3"}
-SEV_TINT = {"CRITICAL": "242,73,92", "HIGH": "255,152,48", "MEDIUM": "250,222,42", "LOW": "87,148,242", "UNKNOWN": "159,167,179"}
+from . import report, store, tlsutil
+from .charts import SEV_COLOR, SEV_TINT, sev_chart as _sev_chart  # noqa: F401  (SEV_COLOR is used by the tests)
 
 CSS = ("""body{font:14px/1.4 system-ui,sans-serif;margin:0 auto;max-width:1100px;padding:0 1em;color:#202226}
 a{color:#3871DC}nav a{margin-right:1em}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:3px 6px;text-align:left;vertical-align:top}
 th{background:#f4f5f5}"""
        + "".join(f".{k}{{background:rgba({v},.28)}}" for k, v in SEV_TINT.items())
        + """.resolved{color:#888}.n{text-align:right}form{display:inline}input,button{font:inherit}small{color:#666}
-.sev{display:inline-block;padding:0 .5em;border-radius:3px}svg.chart{width:100%;max-width:640px;height:auto;display:block;margin:.5em 0}
+.sev{display:inline-block;padding:0 .5em;border-radius:3px}a.btn{display:inline-block;background:#3871DC;color:#fff;text-decoration:none;padding:5px 12px;border-radius:4px}svg.chart{width:100%;max-width:640px;height:auto;display:block;margin:.5em 0}
 svg.chart text{font:13px system-ui,sans-serif;fill:#202226}svg.chart .v{font-weight:600}svg.chart .ax{stroke:#c7c9cc;stroke-width:1}""")
 
 SEV_SQL = "CASE v.severity WHEN 'CRITICAL' THEN 4 WHEN 'HIGH' THEN 3 WHEN 'MEDIUM' THEN 2 WHEN 'LOW' THEN 1 ELSE 0 END"
@@ -28,7 +26,7 @@ SEV_SQL = "CASE v.severity WHEN 'CRITICAL' THEN 4 WHEN 'HIGH' THEN 3 WHEN 'MEDIU
 def page(title, body):
     nav = " ".join(f'<a href="{u}">{t}</a>' for u, t in
                    [("/", "Dashboard"), ("/alerts", "Alerts"), ("/hosts", "Hosts"), ("/software", "Software"),
-                    ("/vulns", "Vulnerabilities"), ("/cpe", "Windows mapping"), ("/feeds", "Feed status")])
+                    ("/vulns", "Vulnerabilities"), ("/cpe", "Windows mapping"), ("/feeds", "Feed status"), ("/report", "Report")])
     return (f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
             f"<title>{e(title)} - ocspy</title><style>{CSS}</style><nav><h2>ocspy</h2>{nav}</nav><h3>{e(title)}</h3>{body}").encode()
 
@@ -84,24 +82,8 @@ def qurl(path, **kw):
 
 
 def sev_chart(by):
-    """Open alerts per severity as horizontal bars (inline SVG, no JavaScript). Each bar links to the filtered alert list."""
-    order = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")
-    if not any(by.get(k, 0) for k in order):
-        return "<p><i>No open alerts.</i></p>"
-    top, row, thick, x0, span = max(by.get(k, 0) for k in order), 32, 20, 96, 440
-    out = [f'<svg class=chart viewBox="0 0 640 {row * len(order) + 4}" role=img aria-label="Open alerts by severity">']
-    for i, k in enumerate(order):
-        n, y = by.get(k, 0), 4 + i * row
-        w = round(n / top * span)
-        out.append(f'<a href="{e(qurl("/alerts", status="open", severity=k))}"><title>{k}: {n} open alerts</title>'
-                   f'<rect x=0 y={y} width=640 height={row} fill=transparent />'
-                   f'<text x=0 y={y + 15}>{k.capitalize()}</text>')
-        if w:
-            r = min(4, w)
-            out.append(f'<path fill="{SEV_COLOR[k]}" d="M{x0},{y + 2}h{w - r}a{r},{r} 0 0 1 {r},{r}v{thick - 2 * r}a{r},{r} 0 0 1 -{r},{r}h-{w - r}z" />')
-        out.append(f'<text class=v x={x0 + w + 8} y={y + 15}>{n}</text></a>')
-    out.append(f'<line class=ax x1={x0} y1=2 x2={x0} y2={row * len(order) + 2} /></svg>')
-    return "".join(out)
+    """Dashboard chart: each bar links to the filtered alert list."""
+    return _sev_chart(by, lambda k: qurl("/alerts", status="open", severity=k))
 
 
 ALERT_SQL = f"""SELECT a.*,h.hostname,v.summary,v.severity,v.cvss FROM alerts a JOIN hosts h ON h.id=a.host_id
@@ -161,7 +143,7 @@ def make_handler(cfg, dbfactory, sync_event):
             db = dbfactory()
             try:
                 fn = {"/": self.dashboard, "/alerts": self.alerts, "/hosts": self.hosts, "/host": self.host, "/host/delete": self.host_delete,
-                      "/software": self.software, "/vulns": self.vulns, "/vuln": self.vuln, "/feeds": self.feeds, "/cpe": self.cpe,
+                      "/software": self.software, "/vulns": self.vulns, "/vuln": self.vuln, "/feeds": self.feeds, "/cpe": self.cpe, "/report": self.report_page,
                       "/api/alerts": self.api_alerts, "/alerts.atom": self.atom}.get(u.path)
                 if not fn:
                     return self._send(404, page("Not found", "<p>no such page</p>"))
@@ -179,8 +161,15 @@ def make_handler(cfg, dbfactory, sync_event):
             top = db.execute(f"{GROUPED_SQL} WHERE a.status='open' {GROUP_BY} ORDER BY {SEV_SQL} DESC, COALESCE(v.cvss,0) DESC, a.id DESC LIMIT 25").fetchall()
             body = (f"<p>{c('SELECT COUNT(*) FROM hosts')} hosts &middot; {c('SELECT COUNT(*) FROM software')} installed components "
                     f"&middot; {c('SELECT COUNT(DISTINCT name) FROM software')} distinct &middot; {c('SELECT COUNT(*) FROM vulns')} relevant advisories</p>"
+                    f'<p><a class=btn href="/report?download=1">Download management report</a> <small><a href="/report">preview</a></small></p>'
                     f"<p>Open alerts: {sev}</p>" + sev_chart(by) + NOTE + table(ALERT_HDR, alert_rows(top)) + '<p><a href="/alerts">all alerts</a></p>')
             self._send(200, page("Dashboard", body))
+
+        def report_page(self, db, q):
+            """Management report. ?download=1 makes the browser save it as a file instead of showing it."""
+            now = datetime.now(timezone.utc)
+            hdr = [("Content-Disposition", f'attachment; filename="{report.filename(now)}"')] if q.get("download") else []
+            self._send(200, report.build(db, now).encode(), headers=hdr)
 
         def alerts(self, db, q):
             st = q.get("status", "open")
