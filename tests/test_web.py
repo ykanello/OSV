@@ -98,6 +98,14 @@ class Ui(unittest.TestCase):
         self.assertIn(f"/host/delete?id={self.ids['web1']}", page)
         self.assertIn(f"/alerts?host={self.ids['web1']}", page)
 
+    def test_software_page_query_uses_the_alerts_index(self):      # without it the unfiltered list took minutes on 100k+ alerts
+        db = store.connect(self.path)
+        plan = " ".join(r[3] for r in db.execute(
+            "EXPLAIN QUERY PLAN SELECT COUNT(DISTINCT a.vuln_id) FROM alerts a WHERE a.pkg=? AND a.version=? AND a.source=? AND a.status='open'",
+            ("x", "1", "dpkg")))
+        db.close()
+        self.assertIn("alerts_pkg", plan)
+
     def test_zz_delete_host_from_gui(self):                # runs last: it removes a host
         hid = self.ids["patched"]
         self.assertIn("Yes, delete", self.get(f"/host/delete?id={hid}"))

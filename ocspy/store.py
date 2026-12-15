@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS alerts(
   status TEXT NOT NULL DEFAULT 'open', first_seen TEXT, resolved_at TEXT, resolved_why TEXT, notified_at TEXT,
   UNIQUE(host_id,pkg,version,source,location,vuln_id));
 CREATE INDEX IF NOT EXISTS alerts_status ON alerts(status, id);
+CREATE INDEX IF NOT EXISTS alerts_pkg ON alerts(pkg, version, source, status);   -- Software page: open alerts per installed package
 CREATE TABLE IF NOT EXISTS feed_state(
   base TEXT PRIMARY KEY, cursor TEXT, wanted TEXT, last_run TEXT, last_error TEXT, last_count INTEGER);
 CREATE TABLE IF NOT EXISTS cpe_map(
