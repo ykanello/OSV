@@ -44,10 +44,11 @@ def alert_rows(rs, ack=True):
         form = (f'<form method=post action="/alerts/ack"><input type=hidden name=id value={r["id"]}>'
                 f'<button>ack</button></form>') if ack and r["status"] == "open" else ""
         cv = f' {r["cvss"]}' if r["cvss"] else ""
+        more = f" &middot; +{r['members'] - 1} more from {e(r['srcpkg'])}" if r["members"] > 1 else ""
         out.append(
             f'<tr class="{e(r["status"])}"><td class="{e(r["severity"])}">{e(r["severity"])}{cv}</td>'
             f'<td><a href="/host?id={r["host_id"]}">{e(r["hostname"])}</a></td>'
-            f'<td><a href="/software?name={urllib.parse.quote(r["pkg"])}">{e(r["pkg"])}</a> {e(r["version"])} <small>{e(r["source"])}</small></td>'
+            f'<td><a href="/software?name={urllib.parse.quote(r["pkg"])}">{e(r["pkg"])}</a> {e(r["version"])} <small>{e(r["source"])}{more}</small></td>'
             f'<td><a href="/vuln?id={urllib.parse.quote(r["vuln_id"])}">{e(r["vuln_id"])}</a><br><small>{e(r["summary"] or "")[:140]}</small></td>'
             f'<td>{e(r["fixed"] or "no fix known")}</td><td><small>{e(r["first_seen"])}</small></td>'
             f'<td>{e(r["status"])} {form}</td></tr>')
@@ -104,7 +105,14 @@ def sev_chart(by):
 
 
 ALERT_SQL = f"""SELECT a.*,h.hostname,v.summary,v.severity,v.cvss FROM alerts a JOIN hosts h ON h.id=a.host_id
-                JOIN vulns v ON v.id=a.vuln_id"""
+                JOIN vulns v ON v.id=a.vuln_id"""      # raw, one row per binary package: JSON API and Atom feed
+# UI lists: one row per source package (see store.GROUP_EXPR); id is the lowest alert id of the group, members its size.
+# Append WHERE ... GROUP BY {store.GROUP_EXPR}, a.status ORDER BY ...
+GROUPED_SQL = f"""SELECT MIN(a.id) id,a.host_id,a.pkg,a.version,a.source,a.location,a.vuln_id,a.fixed,a.status,a.first_seen,
+                  h.hostname,v.summary,v.severity,v.cvss,COUNT(*) members,COALESCE(s.match_name,a.pkg) srcpkg
+                  FROM alerts a JOIN hosts h ON h.id=a.host_id JOIN vulns v ON v.id=a.vuln_id {store.SRC_JOIN}"""
+GROUP_BY = f"GROUP BY {store.GROUP_EXPR}, a.status"
+NOTE = "<p><small>Counted once per source package: a kernel's headers, modules and tools are one entry.</small></p>"
 ALERT_HDR = ["Severity", "Host", "Installed", "Vulnerability", "Fixed in", "First seen", "Status"]
 
 
@@ -164,13 +172,14 @@ def make_handler(cfg, dbfactory, sync_event):
         def dashboard(self, db, q):
             c = lambda sql: db.execute(sql).fetchone()[0]
             by = {r[0]: r[1] for r in db.execute(
-                "SELECT v.severity,COUNT(*) FROM alerts a JOIN vulns v ON v.id=a.vuln_id WHERE a.status='open' GROUP BY 1")}
+                f"SELECT v.severity,COUNT(DISTINCT {store.GROUP_KEY}) FROM alerts a JOIN vulns v ON v.id=a.vuln_id {store.SRC_JOIN} "
+                "WHERE a.status='open' GROUP BY 1")}
             sev = " &middot; ".join(f'<span class="sev {k}">{k}: {by.get(k, 0)}</span>'
                                     for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"))
-            top = db.execute(f"{ALERT_SQL} WHERE a.status='open' ORDER BY {SEV_SQL} DESC, COALESCE(v.cvss,0) DESC, a.id DESC LIMIT 25").fetchall()
+            top = db.execute(f"{GROUPED_SQL} WHERE a.status='open' {GROUP_BY} ORDER BY {SEV_SQL} DESC, COALESCE(v.cvss,0) DESC, a.id DESC LIMIT 25").fetchall()
             body = (f"<p>{c('SELECT COUNT(*) FROM hosts')} hosts &middot; {c('SELECT COUNT(*) FROM software')} installed components "
                     f"&middot; {c('SELECT COUNT(DISTINCT name) FROM software')} distinct &middot; {c('SELECT COUNT(*) FROM vulns')} relevant advisories</p>"
-                    f"<p>Open alerts: {sev}</p>" + sev_chart(by) + table(ALERT_HDR, alert_rows(top)) + '<p><a href="/alerts">all alerts</a></p>')
+                    f"<p>Open alerts: {sev}</p>" + sev_chart(by) + NOTE + table(ALERT_HDR, alert_rows(top)) + '<p><a href="/alerts">all alerts</a></p>')
             self._send(200, page("Dashboard", body))
 
         def alerts(self, db, q):
@@ -186,7 +195,7 @@ def make_handler(cfg, dbfactory, sync_event):
             if sev:
                 where.append("v.severity=?")
                 args.append(sev)
-            rows = db.execute(f"{ALERT_SQL} WHERE {' AND '.join(where)} ORDER BY {SEV_SQL} DESC, a.id DESC LIMIT 1000", args).fetchall()
+            rows = db.execute(f"{GROUPED_SQL} WHERE {' AND '.join(where)} {GROUP_BY} ORDER BY {SEV_SQL} DESC, a.id DESC LIMIT 1000", args).fetchall()
             keep = {"host": host, "pkg": pkg, "severity": sev}
             tabs = " | ".join(f'<a href="{e(qurl("/alerts", status=x, **keep))}">{x}</a>' for x in ("open", "acked", "resolved"))
             clear = f' <a href="{e(qurl("/alerts", status=st))}">clear</a>' if (host is not None or pkg or sev) else ""
@@ -194,14 +203,14 @@ def make_handler(cfg, dbfactory, sync_event):
                     f'<input name=pkg value="{e(pkg)}" placeholder="package contains"> {sev_select(sev)} <button>filter</button>{clear}</form>')
             shown = f"<p><small>{len(rows)} shown{' (limit 1000)' if len(rows) == 1000 else ''}</small></p>"
             self._send(200, page(f"Alerts ({st})", f"<p>{tabs} &middot; <a href='/alerts.atom'>atom</a> &middot; <a href='/api/alerts'>json</a></p>"
-                                 + form + shown + table(ALERT_HDR, alert_rows(rows))))
+                                 + form + shown + NOTE + table(ALERT_HDR, alert_rows(rows))))
 
         def hosts(self, db, q):
             rows = [f'<tr><td><a href="/host?id={r["id"]}">{e(r["hostname"])}</a></td><td>{e(r["os_pretty"] or "")}</td>'
                     f'<td>{e(r["ip"] or "")}</td><td class=n>{r["pkgs"]}</td><td class=n><a href="/alerts?host={r["id"]}">{r["open_alerts"]}</a></td><td>{e(r["last_seen"])}</td>'
                     f'<td><a href="/host/delete?id={r["id"]}">delete</a></td></tr>'
-                    for r in db.execute("""SELECT h.*,(SELECT COUNT(*) FROM software WHERE host_id=h.id) pkgs,
-                         (SELECT COUNT(*) FROM alerts WHERE host_id=h.id AND status='open') open_alerts
+                    for r in db.execute(f"""SELECT h.*,(SELECT COUNT(*) FROM software WHERE host_id=h.id) pkgs,
+                         (SELECT COUNT(DISTINCT {store.GROUP_KEY}) FROM alerts a {store.SRC_JOIN} WHERE a.host_id=h.id AND a.status='open') open_alerts
                          FROM hosts h ORDER BY open_alerts DESC, hostname""")]
             self._send(200, page("Hosts", table(["Host", "OS", "IP", "Components", "Open alerts", "Last seen", ""], rows)))
 
@@ -209,7 +218,7 @@ def make_handler(cfg, dbfactory, sync_event):
             h = db.execute("SELECT * FROM hosts WHERE id=?", (q.get("id", 0),)).fetchone()
             if not h:
                 return self._send(404, page("Not found", ""))
-            al = db.execute(f"{ALERT_SQL} WHERE a.host_id=? AND a.status!='resolved' ORDER BY {SEV_SQL} DESC", (h["id"],)).fetchall()
+            al = db.execute(f"{GROUPED_SQL} WHERE a.host_id=? AND a.status!='resolved' {GROUP_BY} ORDER BY {SEV_SQL} DESC", (h["id"],)).fetchall()
             flt = q.get("q", "").strip()
             sw = [f'<tr><td><a href="/software?name={urllib.parse.quote(r["name"])}">{e(r["name"])}</a></td><td>{e(r["version"])}</td><td>{e(r["source"])}</td><td><small>{e(r["location"])}</small></td>'
                   f'<td>{"" if r["eco"] else ("<small>unmapped - <a href=/cpe>map it</a></small>" if r["source"] == "win" else "<small>not matchable</small>")}</td></tr>'
@@ -270,7 +279,7 @@ def make_handler(cfg, dbfactory, sync_event):
         def vulns(self, db, q):
             rows = [f'<tr><td class="{e(r["severity"])}">{e(r["severity"])} {r["cvss"] or ""}</td><td><a href="/vuln?id={urllib.parse.quote(r["id"])}">{e(r["id"])}</a></td>'
                     f'<td>{e(r["summary"] or "")[:160]}</td><td class=n>{r["n"]}</td><td><small>{e(r["modified"] or "")[:19]}</small></td></tr>'
-                    for r in db.execute("""SELECT v.*,(SELECT COUNT(*) FROM alerts WHERE vuln_id=v.id AND status='open') n FROM vulns v
+                    for r in db.execute(f"""SELECT v.*,(SELECT COUNT(DISTINCT {store.GROUP_KEY}) FROM alerts a {store.SRC_JOIN} WHERE a.vuln_id=v.id AND a.status='open') n FROM vulns v
                          ORDER BY modified DESC LIMIT 300""")]
             self._send(200, page("Latest relevant advisories", table(["Severity", "ID", "Summary", "Affected installs", "Modified"], rows)))
 
@@ -278,7 +287,7 @@ def make_handler(cfg, dbfactory, sync_event):
             v = db.execute("SELECT * FROM vulns WHERE id=?", (q.get("id", ""),)).fetchone()
             if not v:
                 return self._send(404, page("Not found", ""))
-            al = db.execute(f"{ALERT_SQL} WHERE a.vuln_id=? ORDER BY a.status, h.hostname", (v["id"],)).fetchall()
+            al = db.execute(f"{GROUPED_SQL} WHERE a.vuln_id=? {GROUP_BY} ORDER BY a.status, h.hostname", (v["id"],)).fetchall()
             link = f'<a href="{e(v["url"])}" rel="noreferrer">{e(v["url"])}</a>' if (v["url"] or "").startswith("http") else ""
             self._send(200, page(v["id"], f'<p class="{e(v["severity"])}">{e(v["severity"])} {v["cvss"] or ""}</p><p>{e(v["summary"] or "")}</p>'
                                  f'<p><small>aliases: {e(v["aliases"] or "-")} &middot; published {e(v["published"] or "")} &middot; modified {e(v["modified"] or "")}'
@@ -352,7 +361,8 @@ def make_handler(cfg, dbfactory, sync_event):
                 db = dbfactory()
                 try:
                     with db:
-                        db.execute("UPDATE alerts SET status='acked' WHERE id=? AND status='open'", (form.get("id"),))
+                        db.executemany("UPDATE alerts SET status='acked' WHERE id=? AND status='open'",
+                                       [(i,) for i in store.alert_group(db, intval(form.get("id")))])
                 finally:
                     db.close()
                 return self._send(303, b"", "text/plain", [("Location", self.headers.get("Referer") or "/")])
