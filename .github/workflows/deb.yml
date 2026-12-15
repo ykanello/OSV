@@ -11,6 +11,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Release tag must match __version__ (package versions come from it)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          ver=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' ocspy/__init__.py)
+          if [ "${GITHUB_REF_NAME#v}" != "$ver" ]; then
+            echo "::error::tag $GITHUB_REF_NAME but ocspy/__init__.py has __version__ = \"$ver\": bump it, merge, and tag the merge commit"
+            exit 1
+          fi
       - name: Build packages
         run: packaging/deb/build.sh
       - name: Build Windows agent MSI
