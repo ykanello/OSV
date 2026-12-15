@@ -8,7 +8,7 @@ from html import escape as e
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import cpe as C
-from . import store
+from . import store, tlsutil
 
 CSS = """body{font:14px/1.4 system-ui,sans-serif;margin:0 auto;max-width:1100px;padding:0 1em;color:#222}
 nav a{margin-right:1em}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:3px 6px;text-align:left;vertical-align:top}
@@ -58,6 +58,7 @@ def make_handler(cfg, dbfactory, sync_event):
 
     class H(BaseHTTPRequestHandler):
         server_version = "ocspy"
+        timeout = 60        # per socket operation; also bounds a stalled TLS handshake (done lazily, in the worker thread)
 
         def log_message(self, *a):
             pass
@@ -274,7 +275,23 @@ def make_handler(cfg, dbfactory, sync_event):
     return H
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    ctx = None
+
+    def get_request(self):
+        sock, addr = self.socket.accept()
+        if self.ctx:   # handshake happens on first read inside the handler thread, so a slow client cannot stall accept()
+            sock = self.ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+        return sock, addr
+
+    def handle_error(self, request, client_address):
+        pass            # failed handshakes / resets by scanners are noise, not errors
+
+
 def serve(cfg, dbfactory, sync_event):
-    host, _, port = cfg.get("server", {}).get("listen", "127.0.0.1:8080").rpartition(":")
-    srv = ThreadingHTTPServer((host or "127.0.0.1", int(port)), make_handler(cfg, dbfactory, sync_event))
+    s = cfg.get("server", {})
+    host, _, port = s.get("listen", "127.0.0.1:8080").rpartition(":")
+    srv = Server((host or "127.0.0.1", int(port)), make_handler(cfg, dbfactory, sync_event))
+    srv.ctx = tlsutil.server_context(s)
     return srv

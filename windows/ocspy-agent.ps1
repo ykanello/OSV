@@ -1,9 +1,11 @@
 <#
  ocspy Windows agent - no Python needed (PowerShell 5.1+). Same JSON schema as agent.py.
- .\ocspy-agent.ps1 -Server http://inv:8080 -Token SECRET [-Scan C:\apps,D:\srv] [-DryRun]
+ .\ocspy-agent.ps1 -Server https://inv:8443 -Token SECRET [-PinSha256 HEX] [-Scan C:\apps,D:\srv] [-DryRun]
+ -PinSha256: trust only a server certificate with this SHA-256 (self-signed servers); get it with `ocspy fingerprint`.
+ TLS 1.3 needs Windows 11 / Server 2022+; older Windows falls back to 1.2, so set tls_min_version = "1.2" on the server for them.
  Schedule:  schtasks /Create /TN ocspy /SC HOURLY /RU SYSTEM /TR "powershell -NoProfile -ExecutionPolicy Bypass -File C:\ocspy\ocspy-agent.ps1 -Server ... -Token ..."
 #>
-param([string]$Server, [string]$Token = $env:OCSPY_TOKEN, [string[]]$Scan = @(), [switch]$DryRun)
+param([string]$Server, [string]$Token = $env:OCSPY_TOKEN, [string[]]$Scan = @(), [string]$PinSha256 = $env:OCSPY_PIN, [switch]$DryRun)
 $ErrorActionPreference = 'SilentlyContinue'
 $pk = New-Object System.Collections.Generic.List[object]
 function Add-Pkg($n, $v, $src, $loc = '', $pub = '') { if ($n -and $v) { $pk.Add([ordered]@{name = "$n"; version = "$v"; source = $src; location = $loc; publisher = "$pub" }) } }
@@ -56,5 +58,16 @@ $report = [ordered]@{
 }
 $json = $report | ConvertTo-Json -Depth 5 -Compress
 if ($DryRun -or -not $Server) { $json; return }
+if ($Server -notmatch '^https://') { Write-Warning 'plain http: token and inventory are sent unencrypted' }
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288 } catch { }   # 12288 = Tls13
+if ($PinSha256) {
+  $script:pin = ($PinSha256 -replace '[:\s]', '' -replace '^sha256', '').ToLower()
+  # runs during the handshake, i.e. before the token is sent
+  [Net.ServicePointManager]::ServerCertificateValidationCallback = {
+    param($sender, $cert, $chain, $errors)
+    $h = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($cert.GetRawCertData())).Replace('-', '').ToLower()
+    return ($h -eq $script:pin)
+  }
+}
 Invoke-RestMethod -Method Post -Uri ($Server.TrimEnd('/') + '/api/inventory') -Body ([Text.Encoding]::UTF8.GetBytes($json)) `
   -ContentType 'application/json' -Headers @{ Authorization = "Bearer $Token" } -TimeoutSec 120

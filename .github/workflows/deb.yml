@@ -36,6 +36,8 @@ jobs:
             test -f /etc/ocspy/ocspy.toml
             test "$(stat -c %a /etc/ocspy/ocspy.toml)" = 600
             test -n "$(ocspy token)"
+            test -f /etc/ocspy/tls.crt
+            test "$(ocspy fingerprint --cert /etc/ocspy/tls.crt | wc -c)" = 65
             ocspy-agent --dry-run > /dev/null
             python3 -c "import ocspy.web, ocspy.nvd"
             dpkg --purge ocspy-server ocspy-agent

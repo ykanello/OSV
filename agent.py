@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """ocspy agent: collect installed software and push it to the server. Python stdlib only.
 
-  agent.py --server http://inv.example:8080 --token SECRET [--scan /srv --scan /opt] [--dry-run]
+  agent.py --server https://inv.example:8443 --token SECRET [--pin-sha256 HEX | --ca-file crt] [--scan /srv] [--dry-run]
 Run from cron/systemd timer, e.g.  17 * * * *  /usr/local/bin/ocspy-agent --server ... --token ...
 """
 import argparse
+import hashlib
+import hmac
+import http.client
 import json
 import os
 import platform
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
-import urllib.request
+import urllib.parse
 
 
 def run(cmd, timeout=180):
@@ -184,10 +188,49 @@ def collect(scan_paths):
     return {"host": host_info(), "packages": uniq}
 
 
+def post(server, token, body, ca_file=None, pin=None, min_tls="1.3", timeout=120):
+    """POST the report. https: certificate verified (system CAs, or --ca-file, or pinned fingerprint), TLS >= min_tls.
+    With a pin, the token is only sent after the server certificate's SHA-256 matches."""
+    u = urllib.parse.urlsplit(server)
+    path = u.path.rstrip("/") + "/api/inventory"
+    if u.scheme == "https":
+        ctx = ssl.create_default_context(cafile=ca_file)
+        ctx.minimum_version = {"1.3": ssl.TLSVersion.TLSv1_3, "1.2": ssl.TLSVersion.TLSv1_2}[min_tls]
+        if pin:                      # trust is the fingerprint, not a CA / hostname
+            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+        conn = http.client.HTTPSConnection(u.hostname, u.port or 443, context=ctx, timeout=timeout)
+    elif u.scheme == "http":
+        if pin or ca_file:
+            raise SystemExit("error: --pin-sha256/--ca-file need an https:// server URL")
+        print("warning: plain http - the token and inventory are sent unencrypted", file=sys.stderr)
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+    else:
+        raise SystemExit("error: --server must start with http:// or https://")
+    try:
+        conn.connect()
+        if pin:
+            got = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
+            want = pin.lower().replace(":", "").replace("sha256", "").strip()
+            if not hmac.compare_digest(got, want):
+                raise SystemExit(f"error: server certificate fingerprint {got} does not match the pin - nothing sent")
+        conn.request("POST", path, body, {"Content-Type": "application/json", "Authorization": "Bearer " + token})
+        r = conn.getresponse()
+        data = r.read().decode(errors="replace")
+        if r.status >= 400:
+            raise SystemExit(f"error: server answered {r.status}: {data[:200]}")
+        return data
+    finally:
+        conn.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--server", help="e.g. http://inventory:8080")
+    ap.add_argument("--server", help="e.g. https://inventory:8443")
     ap.add_argument("--token", default=os.environ.get("OCSPY_TOKEN", ""))
+    ap.add_argument("--pin-sha256", default=os.environ.get("OCSPY_PIN", ""),
+                    help="trust only a server certificate with this SHA-256 fingerprint (for self-signed servers)")
+    ap.add_argument("--ca-file", help="PEM file with the CA / self-signed certificate to trust instead of the system store")
+    ap.add_argument("--min-tls", choices=["1.2", "1.3"], default="1.3", help="minimum TLS version (default 1.3)")
     ap.add_argument("--scan", action="append", default=[], help="extra directory to scan for venvs/node_modules")
     ap.add_argument("--dry-run", action="store_true", help="print the report instead of sending it")
     a = ap.parse_args()
@@ -195,10 +238,15 @@ def main():
     if a.dry_run or not a.server:
         json.dump(rep, sys.stdout, indent=1)
         return
-    req = urllib.request.Request(a.server.rstrip("/") + "/api/inventory", json.dumps(rep).encode(),
-                                 {"Content-Type": "application/json", "Authorization": "Bearer " + a.token})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        print(r.read().decode())
+    try:
+        print(post(a.server, a.token, json.dumps(rep).encode(), a.ca_file, a.pin_sha256 or None, a.min_tls))
+    except ssl.SSLCertVerificationError as e:
+        raise SystemExit(f"error: server certificate not trusted ({e.verify_message}). For a self-signed server use "
+                         "--pin-sha256 <fingerprint> (see `ocspy fingerprint`) or --ca-file <tls.crt>")
+    except ssl.SSLError as e:
+        raise SystemExit(f"error: TLS failure ({e.reason}); the agent needs TLS >= {a.min_tls} (--min-tls 1.2 to relax)")
+    except OSError as e:
+        raise SystemExit(f"error: cannot reach {a.server}: {e}")
 
 
 if __name__ == "__main__":

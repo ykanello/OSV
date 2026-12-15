@@ -60,7 +60,7 @@ cat > "$t/DEBIAN/postinst" <<'EOC'
 set -e
 if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
-  echo "ocspy-agent installed. Next: sudo ocspy-agent-configure http://SERVER:8080 TOKEN"
+  echo "ocspy-agent installed. Next: sudo ocspy-agent-configure https://SERVER:8443 TOKEN --pin-sha256 FINGERPRINT"
 fi
 exit 0
 EOC
@@ -94,7 +94,7 @@ Package: ocspy-server
 Version: 0
 Architecture: all
 Maintainer: $maint
-Depends: python3, python3 (>= 3.11) | python3-tomli
+Depends: python3, python3 (>= 3.11) | python3-tomli, openssl
 Recommends: ocspy-agent
 Section: admin
 Priority: optional
@@ -113,13 +113,22 @@ if [ "$1" = configure ]; then
     mkdir -p /etc/ocspy
     tok=$(python3 -m ocspy token); pw=$(python3 -m ocspy token | cut -c1-24)
     sed -e "s|CHANGE-ME|$tok|" -e "s|^admin_password = \"\"|admin_password = \"$pw\"|" \
-        -e 's|^listen = .*|listen = "127.0.0.1:8080"|' -e 's|^db = .*|db = "/var/lib/ocspy/ocspy.db"|' \
+        -e 's|^db = .*|db = "/var/lib/ocspy/ocspy.db"|' \
+        -e 's|^# tls_cert = .*|tls_cert = "$CREDENTIALS_DIRECTORY/tls.crt"|' -e 's|^# tls_key = .*|tls_key = "$CREDENTIALS_DIRECTORY/tls.key"|' \
+        -e 's|^listen = .*|listen = "0.0.0.0:8443"|' \
         /usr/share/ocspy/ocspy.example.toml > /etc/ocspy/ocspy.toml
     chmod 600 /etc/ocspy/ocspy.toml
-    echo "ocspy-server: generated /etc/ocspy/ocspy.toml (agent token + web admin password, root-only)."
-    echo "  Web UI: http://127.0.0.1:8080  user 'admin'.  To accept agents from other hosts set listen = \"0.0.0.0:8080\""
-    echo "  (preferably behind a TLS reverse proxy), then: sudo systemctl restart ocspy-server"
-    echo "  Enroll a machine:  sudo ocspy-agent-configure http://THIS-HOST:8080 \$(sudo grep agent_token /etc/ocspy/ocspy.toml | cut -d'\"' -f2)"
+    fp=
+    if [ ! -e /etc/ocspy/tls.crt ]; then
+      python3 -m ocspy gencert --dir /etc/ocspy --cn "$(hostname -f 2>/dev/null || hostname)" >/dev/null && fp=$(python3 -m ocspy fingerprint --cert /etc/ocspy/tls.crt)
+    fi
+    echo "ocspy-server: generated /etc/ocspy/ocspy.toml (agent token + web admin password, root-only)"
+    echo "  and a self-signed TLS certificate /etc/ocspy/tls.crt (TLS 1.3 only). Listening on https://0.0.0.0:8443"
+    echo "  Web UI: user 'admin', password in /etc/ocspy/ocspy.toml (browsers will warn about the self-signed certificate;"
+    echo "  put your own certificate in /etc/ocspy/tls.crt + tls.key and restart to avoid that)."
+    echo "  Enroll a machine (pins this server's certificate):"
+    echo "    sudo ocspy-agent-configure https://$(hostname -f 2>/dev/null || hostname):8443 TOKEN --pin-sha256 $fp"
+    echo "  TOKEN: sudo grep agent_token /etc/ocspy/ocspy.toml"
   fi
   command -v py3compile >/dev/null 2>&1 && py3compile -p ocspy-server || true
   if [ -d /run/systemd/system ]; then

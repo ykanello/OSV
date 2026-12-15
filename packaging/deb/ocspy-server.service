@@ -12,6 +12,8 @@ WorkingDirectory=/var/lib/ocspy
 Environment=PYTHONUNBUFFERED=1
 # the config holds the agent token / admin password / SMTP password: root:root 0600, handed in as a credential
 LoadCredential=ocspy.toml:/etc/ocspy/ocspy.toml
+LoadCredential=tls.crt:/etc/ocspy/tls.crt
+LoadCredential=tls.key:/etc/ocspy/tls.key
 ExecStart=/usr/bin/ocspy serve -c ${CREDENTIALS_DIRECTORY}/ocspy.toml
 Restart=on-failure
 RestartSec=5

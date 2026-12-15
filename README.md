@@ -46,6 +46,19 @@ and source version, which is how those distros publish advisories.
 ## Tests
     python -m unittest discover -s tests
 
+## TLS (1.3)
+The server can terminate TLS itself: set `tls_cert`, `tls_key` (and optionally `tls_min_version`, default `"1.3"`, `"1.2"` allowed)
+under `[server]`. `python -m ocspy gencert --cn inventory.example.org [--san 10.0.0.5]` makes a self-signed ECDSA pair
+(10-year, SAN-aware); `python -m ocspy fingerprint --cert tls.crt` prints its SHA-256. The Debian package does all of
+this on install and listens on `https://0.0.0.0:8443`.
+
+The agent requires TLS 1.3 and verifies the server. Trust a private server one of two ways:
+`--pin-sha256 <fingerprint>` (token is only sent if the certificate matches; also works with the PowerShell agent as
+`-PinSha256`) or `--ca-file tls.crt` (normal chain + hostname verification against that file). A server with a real CA
+certificate needs neither. `--min-tls 1.2` relaxes the agent. Plain `http://` still works but prints a warning.
+Not implemented: client certificates (mTLS) - the UI shares the port, so requiring them would lock browsers out - and
+pinning by public key, so renewing a pinned certificate means re-enrolling agents with the new fingerprint.
+
 ## Windows
 * `windows/ocspy-agent.ps1` (PowerShell 5.1+, no Python needed) or `agent.py` on Windows (reads the registry via `winreg`).
   Both report installed programs (HKLM 64/32-bit + HKCU), global pip/npm, and `-Scan`/`--scan` directories.
@@ -68,10 +81,10 @@ Two architecture-independent `.deb`s (Debian 12/13, Ubuntu 22.04/24.04; Python 3
     sudo apt install ./ocspy-server_0.1.0-1_all.deb
     # every machine to inventory
     sudo apt install ./ocspy-agent_0.1.0-1_all.deb
-    sudo ocspy-agent-configure http://SERVER:8080 TOKEN [--scan /srv]   # enables the hourly timer + sends a first report
+    sudo ocspy-agent-configure https://SERVER:8443 TOKEN --pin-sha256 FINGERPRINT [--scan /srv]   # hourly timer + first report
 
-The server listens on 127.0.0.1 by default; set `listen` in `/etc/ocspy/ocspy.toml` (ideally behind a TLS reverse proxy)
-to accept remote agents. `dpkg --purge` removes config and database. Build them yourself with `packaging/deb/build.sh`
+The server generates a self-signed certificate and listens on `https://0.0.0.0:8443` (TLS 1.3 only); the postinst prints the
+enroll command including the certificate pin. Replace `/etc/ocspy/tls.crt` + `tls.key` with your own certificate if you prefer. `dpkg --purge` removes config and database. Build them yourself with `packaging/deb/build.sh`
 (needs only `dpkg-deb`); CI builds them on every push, installs them in Debian/Ubuntu containers, and attaches them to
 a GitHub release when you push a `v*` tag.
 
