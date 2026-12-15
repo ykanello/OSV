@@ -6,6 +6,17 @@ if [ $# -lt 2 ]; then
   echo "usage: ocspy-agent-configure SERVER_URL TOKEN [agent args...]" >&2; exit 1
 fi
 server=$1; token=$2; shift 2; extra="$*"
+case "$server" in
+  http://*:*|https://*:*) ;;
+  *) echo "error: SERVER_URL must look like https://HOST:8443 (scheme and port are required), got: $server" >&2; exit 1 ;;
+esac
+case "$server" in
+  https://*) case "$extra" in
+    *--pin-sha256*|*--ca-file*) ;;
+    *) echo "note: https:// with no --pin-sha256/--ca-file only works if the server has a certificate from a trusted CA." >&2
+       echo "      For the self-signed certificate made by ocspy-server, add: --pin-sha256 FINGERPRINT (printed at server install)." >&2 ;;
+  esac ;;
+esac
 case "$server$token$extra" in
   *'"'*|*'\'*|*'$'*|*'`'*|*'
 '*) echo "error: quotes, backslashes, \$, backticks and newlines are not allowed" >&2; exit 1 ;;
@@ -15,7 +26,16 @@ printf 'OCSPY_SERVER="%s"\nOCSPY_TOKEN="%s"\nOCSPY_EXTRA_ARGS="%s"\n' "$server" 
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload
   systemctl enable --now ocspy-agent.timer
-  if [ -n "${OCSPY_CONFIGURE_NOBLOCK:-}" ]; then systemctl start --no-block ocspy-agent.service; else systemctl start ocspy-agent.service && echo "first report sent"; fi
+  if [ -n "${OCSPY_CONFIGURE_NOBLOCK:-}" ]; then
+    systemctl start --no-block ocspy-agent.service
+  elif systemctl start ocspy-agent.service; then
+    echo "first report sent"
+  else
+    echo "error: the first report failed. Last agent errors:" >&2
+    journalctl -u ocspy-agent -n 10 --no-pager -o cat 2>/dev/null | grep -i error | tail -n 3 >&2 || true
+    echo "Config is saved in /etc/ocspy/agent.env. See README, 'Agent troubleshooting'." >&2
+    exit 1
+  fi
 else
   echo "systemd not running: run 'ocspy-agent --server $server' from cron instead"
 fi

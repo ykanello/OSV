@@ -132,6 +132,18 @@ enroll command including the certificate pin. Replace `/etc/ocspy/tls.crt` + `tl
 (needs only `dpkg-deb`); CI builds them on every push, installs them in Debian/Ubuntu containers, and attaches them to
 a GitHub release when you push a `v*` tag.
 
+### Agent troubleshooting
+The agent's settings live in `/etc/ocspy/agent.env`; `ocspy-agent-configure` rewrites it. Errors go to the journal:
+`sudo journalctl -u ocspy-agent -n 20`. Check the server first: `curl -k https://SERVER:8443/` should answer `401`.
+
+| Message | Cause and fix |
+|---|---|
+| `--server must start with http:// or https://` | The URL needs a scheme **and** port: `https://192.168.1.24:8443`, not `192.168.1.24`. |
+| `Connection refused` | Wrong port, or the server only listens on `127.0.0.1` (`listen` in `/etc/ocspy/ocspy.toml`). The package default is `https://0.0.0.0:8443`; plain `python -m ocspy serve` uses `8080` without TLS. |
+| `server certificate not trusted (self signed ...)` | Add the pin: on the server run `python -m ocspy fingerprint --cert /etc/ocspy/tls.crt`, compare it with what the agent sees, then `sudo ocspy-agent-configure https://SERVER:8443 TOKEN --pin-sha256 FINGERPRINT`. |
+| `fingerprint ... does not match the pin` | The server certificate was regenerated; enrol the agent again with the new fingerprint. |
+| `HTTP 401` or `403` from the server | Wrong token; it is `agent_token` in the server's `/etc/ocspy/ocspy.toml`. |
+
 ### Install prompts and unattended installs
 Both packages ask their questions through debconf, so the same answers can be given interactively, preseeded for
 unattended installs, or changed later with `dpkg-reconfigure`:
