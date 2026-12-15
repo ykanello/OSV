@@ -4,6 +4,8 @@
 set -eu
 dist=$(cd "${1:?usage: test-install.sh DIST_DIR}" && pwd)
 export DEBIAN_FRONTEND=noninteractive
+# run quietly, but show everything if it fails
+quiet() { out=$("$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $*" >&2; return 1; }; }
 ok() { echo "ok - $*"; }
 fail() { echo "FAIL - $*" >&2; exit 1; }
 command -v apt-get >/dev/null && apt-get update -qq >/dev/null 2>&1 || true
@@ -15,7 +17,7 @@ ocspy-server ocspy-server/listen_address string 0.0.0.0
 ocspy-server ocspy-server/listen_port string 9443
 ocspy-server ocspy-server/cert_names string inv.example.org, 203.0.113.10
 EOS
-apt-get install -y -qq "$dist"/ocspy-server_*.deb >/dev/null
+quiet apt-get install -y "$dist"/ocspy-server_*.deb
 grep -q '^listen = "0.0.0.0:9443"' /etc/ocspy/ocspy.toml || fail "listen not applied"
 grep -q '^tls_cert = ' /etc/ocspy/ocspy.toml || fail "tls not enabled"
 [ "$(stat -c %a /etc/ocspy/ocspy.toml)" = 600 ] || fail "config not 0600"
@@ -27,7 +29,7 @@ ok "server: preseeded answers applied, TLS cert has requested names"
 
 # 2. hand-edited config survives re-install (answers are not re-applied on upgrades)
 sed -i 's|^listen = .*|listen = "127.0.0.1:7777"|' /etc/ocspy/ocspy.toml
-apt-get install -y -qq --reinstall "$dist"/ocspy-server_*.deb >/dev/null
+quiet apt-get install -y --reinstall "$dist"/ocspy-server_*.deb
 grep -q '^listen = "127.0.0.1:7777"' /etc/ocspy/ocspy.toml || fail "upgrade clobbered the config"
 ok "server: reinstall keeps manual config"
 
@@ -36,7 +38,7 @@ cat <<'EOS' | debconf-set-selections
 ocspy-server ocspy-server/enable_tls boolean false
 ocspy-server ocspy-server/listen_port string 8444
 EOS
-dpkg-reconfigure -fnoninteractive ocspy-server >/dev/null 2>&1
+quiet dpkg-reconfigure -fnoninteractive ocspy-server
 grep -q '^listen = "127.0.0.1:7777"\|^listen = "0.0.0.0:8444"' /etc/ocspy/ocspy.toml || fail "reconfigure did not apply"
 grep -q '^# tls_cert' /etc/ocspy/ocspy.toml || fail "tls not disabled by reconfigure"
 ok "server: dpkg-reconfigure applies new answers"
@@ -49,7 +51,7 @@ ocspy-agent ocspy-agent/token password $tok
 ocspy-agent ocspy-agent/pin string $fp
 ocspy-agent ocspy-agent/extra_args string --scan /srv
 EOS
-apt-get install -y -qq "$dist"/ocspy-agent_*.deb >/dev/null 2>&1
+quiet apt-get install -y "$dist"/ocspy-agent_*.deb
 grep -q '^OCSPY_SERVER="https://inv.example.org:9443"' /etc/ocspy/agent.env || fail "agent url not written"
 grep -q "^OCSPY_TOKEN=\"$tok\"" /etc/ocspy/agent.env || fail "agent token not written"
 grep -q -- "--pin-sha256 $fp --scan /srv" /etc/ocspy/agent.env || fail "agent args not written"

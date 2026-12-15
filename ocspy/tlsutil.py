@@ -1,5 +1,6 @@
 """TLS helpers: server context (TLS 1.3 by default), self-signed certificate generation, fingerprints."""
 import hashlib
+import ipaddress
 import os
 import re
 import ssl
@@ -32,14 +33,22 @@ def fingerprint(cert_path):
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(m.group(0))).hexdigest()
 
 
+def _san(value):
+    """'IP:x' for a real IP address, 'DNS:x' otherwise (a hostname like 'cafe1234' is not an IPv6 address)."""
+    try:
+        ipaddress.ip_address(value)
+        return f"IP:{value}"
+    except ValueError:
+        return f"DNS:{value}"
+
+
 def gencert(directory, cn, sans=(), days=3650, force=False):
     """Create tls.crt / tls.key (ECDSA P-256, self-signed) in `directory` using the openssl CLI."""
     crt, key = os.path.join(directory, "tls.crt"), os.path.join(directory, "tls.key")
     if (os.path.exists(crt) or os.path.exists(key)) and not force:
         raise FileExistsError(f"{crt} or {key} exists (use --force to replace)")
-    names = [f"DNS:{cn}" if not re.fullmatch(r"[0-9.]+|[0-9a-fA-F:]+", cn) else f"IP:{cn}", "DNS:localhost", "IP:127.0.0.1"]
-    for s in sans:
-        names.append(s if re.match(r"(DNS|IP):", s) else (f"IP:{s}" if re.fullmatch(r"[0-9.]+|[0-9a-fA-F:]+", s) else f"DNS:{s}"))
+    names = [_san(cn), "DNS:localhost", "IP:127.0.0.1"]
+    names += [s if re.match(r"(DNS|IP):", s) else _san(s) for s in sans]
     os.makedirs(directory, exist_ok=True)
     old = os.umask(0o077)
     try:

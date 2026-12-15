@@ -2,6 +2,7 @@ import os
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -37,6 +38,15 @@ class TLS(unittest.TestCase):
 
     def url(self, host="127.0.0.1"):
         return f"https://{host}:{self.port}"
+
+    def test_hex_looking_hostnames_are_dns_names(self):
+        for cn in ("a1b2c3d4e5f6", "deadbeef", "cafe"):      # container ids / hostnames made only of hex digits
+            d = tempfile.mkdtemp()
+            crt, _ = tlsutil.gencert(d, cn, ["10.1.2.3", "::1", "host.example.org"])
+            out = subprocess.run(["openssl", "x509", "-in", crt, "-noout", "-ext", "subjectAltName"], capture_output=True, text=True).stdout
+            self.assertIn(f"DNS:{cn}", out)
+            self.assertIn("IP Address:10.1.2.3", out)
+            shutil.rmtree(d)
 
     def test_key_is_private_and_cert_is_pinnable(self):
         self.assertEqual(oct(os.stat(self.key).st_mode & 0o777), "0o600")
