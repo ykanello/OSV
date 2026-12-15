@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+. /usr/share/debconf/confmodule
+db_input high ocspy-agent/server_url || true
+db_go || true
+db_get ocspy-agent/server_url
+if [ -n "$RET" ]; then
+  db_input high ocspy-agent/token || true
+  case "$RET" in https://*) db_input high ocspy-agent/pin || true ;; esac
+  db_input medium ocspy-agent/extra_args || true
+  db_go || true
+fi
+exit 0

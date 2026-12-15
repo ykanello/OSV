@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then systemctl disable --now ocspy-server >/dev/null 2>&1 || true; fi
+command -v py3clean >/dev/null 2>&1 && py3clean -p ocspy-server || true
+exit 0

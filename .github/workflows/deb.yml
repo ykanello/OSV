@@ -24,24 +24,15 @@ jobs:
       matrix:
         image: ["debian:12", "debian:13", "ubuntu:22.04", "ubuntu:24.04"]
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: deb-packages
           path: dist
-      - name: Install, smoke test, purge in ${{ matrix.image }}
+      - name: Install / unattended / reconfigure / purge in ${{ matrix.image }}
         run: |
-          docker run --rm -v "$PWD/dist:/dist:ro" ${{ matrix.image }} sh -euxc '
-            apt-get update -qq
-            apt-get install -y -qq /dist/ocspy-server_*.deb /dist/ocspy-agent_*.deb
-            test -f /etc/ocspy/ocspy.toml
-            test "$(stat -c %a /etc/ocspy/ocspy.toml)" = 600
-            test -n "$(ocspy token)"
-            test -f /etc/ocspy/tls.crt
-            test "$(ocspy fingerprint --cert /etc/ocspy/tls.crt | wc -c)" = 65
-            ocspy-agent --dry-run > /dev/null
-            python3 -c "import ocspy.web, ocspy.nvd"
-            dpkg --purge ocspy-server ocspy-agent
-            test ! -e /etc/ocspy/ocspy.toml'
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/deb/test-install.sh:/test-install.sh:ro" \
+            ${{ matrix.image }} sh /test-install.sh /dist
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: install-test

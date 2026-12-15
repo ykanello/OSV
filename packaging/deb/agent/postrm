@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+if [ "$1" = purge ]; then
+  rm -f /etc/ocspy/agent.env; rmdir --ignore-fail-on-non-empty /etc/ocspy 2>/dev/null || true
+  if [ -e /usr/share/debconf/confmodule ]; then . /usr/share/debconf/confmodule; db_purge || true; fi
+fi
+[ -d /run/systemd/system ] && systemctl daemon-reload || true
+exit 0

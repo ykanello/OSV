@@ -15,7 +15,7 @@ printf 'OCSPY_SERVER="%s"\nOCSPY_TOKEN="%s"\nOCSPY_EXTRA_ARGS="%s"\n' "$server" 
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload
   systemctl enable --now ocspy-agent.timer
-  systemctl start ocspy-agent.service && echo "first report sent"
+  if [ -n "${OCSPY_CONFIGURE_NOBLOCK:-}" ]; then systemctl start --no-block ocspy-agent.service; else systemctl start ocspy-agent.service && echo "first report sent"; fi
 else
   echo "systemd not running: run 'ocspy-agent --server $server' from cron instead"
 fi

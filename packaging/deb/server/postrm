@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+if [ "$1" = purge ]; then
+  rm -f /etc/ocspy/ocspy.toml /etc/ocspy/tls.crt /etc/ocspy/tls.key /etc/ocspy/tls.sig
+  rmdir --ignore-fail-on-non-empty /etc/ocspy 2>/dev/null || true
+  rm -rf /var/lib/private/ocspy /var/lib/ocspy
+  if [ -e /usr/share/debconf/confmodule ]; then . /usr/share/debconf/confmodule; db_purge || true; fi
+fi
+[ -d /run/systemd/system ] && systemctl daemon-reload || true
+exit 0

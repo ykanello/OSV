@@ -1,0 +1,28 @@
+Template: ocspy-server/enable_tls
+Type: boolean
+Default: true
+Description: Encrypt agent and web connections with TLS 1.3?
+ Strongly recommended. A self-signed certificate is generated on this machine (you can replace
+ /etc/ocspy/tls.crt and tls.key with your own later). Answering no serves plain HTTP: the agent token,
+ the web password and the whole software inventory would then cross the network unencrypted.
+
+Template: ocspy-server/listen_address
+Type: string
+Default: 0.0.0.0
+Description: Address the ocspy server should listen on:
+ 0.0.0.0 accepts connections on every interface (needed for agents on other machines). Use 127.0.0.1
+ to listen locally only, for example behind a reverse proxy, or a specific interface address.
+
+Template: ocspy-server/listen_port
+Type: string
+Default: 8443
+Description: TCP port for the ocspy server:
+ Agents and the web interface share this port.
+
+Template: ocspy-server/cert_names
+Type: string
+Default:
+Description: Extra DNS names or IP addresses for the TLS certificate:
+ The certificate always covers this machine's host name, its current IP addresses, localhost and
+ 127.0.0.1. List any other name or address agents will use to reach this server, separated by
+ commas or spaces (for example: inventory.example.org, 203.0.113.10). Leave empty if there are none.

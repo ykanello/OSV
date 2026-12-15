@@ -1,0 +1,27 @@
+Template: ocspy-agent/server_url
+Type: string
+Default:
+Description: URL of the ocspy server (leave empty to configure later):
+ For example https://inventory.example.org:8443. If you fill this in, the agent is enrolled during
+ installation and starts reporting hourly. Leave it empty to do it later with
+ "sudo ocspy-agent-configure URL TOKEN".
+
+Template: ocspy-agent/token
+Type: password
+Description: Agent token of the ocspy server:
+ The server installer showed it; it is also in /etc/ocspy/ocspy.toml on the server (agent_token).
+
+Template: ocspy-agent/pin
+Type: string
+Default:
+Description: Server certificate SHA-256 fingerprint to trust (for self-signed servers):
+ Needed when the server uses its own generated certificate: the agent then only talks to a server
+ presenting exactly this certificate, and the token is never sent otherwise. The server installer
+ prints it (also: "ocspy fingerprint --cert /etc/ocspy/tls.crt" on the server). Leave empty if the
+ server has a certificate from a public CA.
+
+Template: ocspy-agent/extra_args
+Type: string
+Default:
+Description: Extra agent options (optional):
+ For example "--scan /srv --scan /opt" to also inventory libraries bundled with applications.

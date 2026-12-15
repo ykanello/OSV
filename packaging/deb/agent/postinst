@@ -1,0 +1,39 @@
+#!/bin/sh
+set -e
+. /usr/share/debconf/confmodule
+[ "$1" = configure ] || exit 0
+
+# idempotent re-ask (covers plain `dpkg -i`, where the config script is not run)
+db_input high ocspy-agent/server_url || true
+db_go || true
+db_get ocspy-agent/server_url; url=$RET
+if [ -n "$url" ]; then
+  db_input high ocspy-agent/token || true
+  case "$url" in https://*) db_input high ocspy-agent/pin || true ;; esac
+  db_input medium ocspy-agent/extra_args || true
+  db_go || true
+fi
+db_get ocspy-agent/server_url; url=$RET
+db_get ocspy-agent/token;      token=$RET
+db_get ocspy-agent/pin;        pin=$RET
+db_get ocspy-agent/extra_args; extra=$RET
+
+[ -d /run/systemd/system ] && systemctl daemon-reload || true
+if grep -q '^OCSPY_SERVER=""' /etc/ocspy/agent.env 2>/dev/null || [ -n "${DEBCONF_RECONFIGURE:-}" ]; then
+  if [ -n "$url" ] && [ -n "$token" ]; then
+    case "$pin" in ''|*[!0-9A-Fa-f:]*) [ -z "$pin" ] || { echo "ocspy-agent: ignoring malformed fingerprint" >&2; pin=; } ;; esac
+    # shellcheck disable=SC2086   # $extra is meant to be word-split into options
+    if OCSPY_CONFIGURE_NOBLOCK=1 /usr/sbin/ocspy-agent-configure "$url" "$token" ${pin:+--pin-sha256 "$pin"} $extra >&2; then
+      echo "ocspy-agent: enrolled with $url (reports hourly; first report sent now if systemd is running)." >&2
+    else
+      echo "ocspy-agent: could not configure automatically; run: sudo ocspy-agent-configure URL TOKEN [--pin-sha256 FP]" >&2
+    fi
+  elif [ -n "$url" ]; then
+    echo "ocspy-agent: no token given; run: sudo ocspy-agent-configure $url TOKEN [--pin-sha256 FP]" >&2
+  else
+    echo "ocspy-agent installed. Next: sudo ocspy-agent-configure https://SERVER:8443 TOKEN --pin-sha256 FINGERPRINT" >&2
+  fi
+fi
+db_set ocspy-agent/token ""      # do not keep the secret in the debconf database
+db_fset ocspy-agent/token seen false || true
+exit 0

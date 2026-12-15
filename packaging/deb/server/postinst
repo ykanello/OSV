@@ -1,0 +1,84 @@
+#!/bin/sh
+set -e
+. /usr/share/debconf/confmodule
+[ "$1" = configure ] || exit 0
+
+# Same questions as the config script: a no-op when already answered (apt), asks them for plain `dpkg -i`.
+db_input high ocspy-server/enable_tls || true
+db_go || true
+db_input high ocspy-server/listen_address || true
+db_input high ocspy-server/listen_port || true
+db_input high ocspy-server/cert_names || true
+db_go || true
+db_get ocspy-server/enable_tls;    tls=$RET
+db_get ocspy-server/listen_address; addr=$RET
+db_get ocspy-server/listen_port;    port=$RET
+db_get ocspy-server/cert_names;     names=$RET
+
+conf=/etc/ocspy/ocspy.toml
+fresh=; [ -e "$conf" ] || fresh=1
+# answers are applied on first install and on dpkg-reconfigure - never silently on upgrades (the admin may have edited the file)
+apply=; { [ -n "$fresh" ] || [ -n "${DEBCONF_RECONFIGURE:-}" ]; } && apply=1
+
+if [ -n "$apply" ]; then
+  case "$addr" in ''|*[!A-Za-z0-9.:_-]*) echo "ocspy-server: invalid listen address '$addr', using 0.0.0.0" >&2; addr=0.0.0.0 ;; esac
+  case "$port" in ''|*[!0-9]*) port=8443 ;; *) { [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; } || port=8443 ;; esac
+  umask 077
+  mkdir -p /etc/ocspy
+  fqdn=$(hostname -f 2>/dev/null || hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo localhost)
+  ips=$(hostname -I 2>/dev/null || true)
+  # TLS certificate: always present (the unit hands it over as a credential), regenerated when the name list changes
+  set --
+  for n in $ips $(echo "$names" | tr ',;' '  '); do
+    case "$n" in ''|*[!A-Za-z0-9.:_-]*) echo "ocspy-server: ignoring invalid certificate name '$n'" >&2 ;; *) set -- "$@" --san "$n" ;; esac
+  done
+  sig="$fqdn|$*"
+  certnew=
+  if [ ! -e /etc/ocspy/tls.crt ] || [ "$(cat /etc/ocspy/tls.sig 2>/dev/null)" != "$sig" ]; then
+    python3 -m ocspy gencert --dir /etc/ocspy --cn "$fqdn" --force "$@" >/dev/null
+    echo "$sig" > /etc/ocspy/tls.sig
+    certnew=1
+  fi
+  fp=$(python3 -m ocspy fingerprint --cert /etc/ocspy/tls.crt)
+
+  if [ -n "$fresh" ]; then
+    tok=$(python3 -m ocspy token); pw=$(python3 -m ocspy token | cut -c1-24)
+    sed -e "s|CHANGE-ME|$tok|" -e "s|^admin_password = \"\"|admin_password = \"$pw\"|" \
+        -e 's|^db = .*|db = "/var/lib/ocspy/ocspy.db"|' /usr/share/ocspy/ocspy.example.toml > "$conf"
+    chmod 600 "$conf"
+  fi
+  sed -i -e "s|^listen = .*|listen = \"$addr:$port\"|" "$conf"
+  if [ "$tls" = true ]; then
+    sed -i -e 's|^#* *tls_cert = .*|tls_cert = "$CREDENTIALS_DIRECTORY/tls.crt"|' -e 's|^#* *tls_key = .*|tls_key = "$CREDENTIALS_DIRECTORY/tls.key"|' "$conf"
+    scheme=https
+  else
+    sed -i -e 's|^tls_cert = |# tls_cert = |' -e 's|^tls_key = |# tls_key = |' "$conf"
+    scheme=http
+  fi
+fi
+
+command -v py3compile >/dev/null 2>&1 && py3compile -p ocspy-server || true
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+  systemctl enable ocspy-server >/dev/null 2>&1 || true
+  systemctl restart ocspy-server || echo "ocspy-server failed to start: journalctl -u ocspy-server" >&2
+fi
+
+if [ -n "$apply" ]; then
+  host=$fqdn; [ "$addr" = 0.0.0.0 ] || [ "$addr" = :: ] || host=$addr
+  {
+    echo "ocspy-server: configured $scheme://$addr:$port  (config /etc/ocspy/ocspy.toml, root-only)"
+    if [ "$scheme" = https ]; then
+      echo "  TLS 1.3 only, self-signed certificate /etc/ocspy/tls.crt, SHA-256 $fp"
+      [ -z "$certnew" ] || [ -n "$fresh" ] || echo "  (certificate was regenerated: agents pinned to the old one must be re-enrolled)"
+    else
+      echo "  WARNING: TLS is OFF - token, password and inventory travel unencrypted."
+    fi
+    echo "  Web UI: user 'admin', password: sudo grep admin_password /etc/ocspy/ocspy.toml"
+    pinarg=; [ "$scheme" = https ] && pinarg=" --pin-sha256 $fp"
+    echo "  Enroll a machine with:  sudo ocspy-agent-configure $scheme://$host:$port TOKEN${pinarg}"
+    echo "  TOKEN:                  sudo grep agent_token /etc/ocspy/ocspy.toml"
+    echo "  Unattended agent install: see 'Unattended installs' in /usr/share/doc/ocspy-server/README.md"
+  } >&2
+fi
+exit 0

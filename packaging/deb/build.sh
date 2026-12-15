@@ -29,7 +29,7 @@ finish() {  # $1=pkg  $2=tree
   find "$2" -type d -exec chmod 755 {} +
   find "$2" -type f ! -perm -u+x -exec chmod 644 {} +
   [ ! -e "$2/etc/ocspy/agent.env" ] || chmod 600 "$2/etc/ocspy/agent.env"
-  chmod 755 "$2"/DEBIAN/postinst "$2"/DEBIAN/prerm "$2"/DEBIAN/postrm 2>/dev/null || true
+  chmod 755 "$2"/DEBIAN/config "$2"/DEBIAN/postinst "$2"/DEBIAN/prerm "$2"/DEBIAN/postrm 2>/dev/null || true
   dpkg-deb --root-owner-group -Zxz --build "$2" "$out/$1_${ver}-${rev}_all.deb" >/dev/null
   echo "built $out/$1_${ver}-${rev}_all.deb"
 }
@@ -46,7 +46,7 @@ Package: ocspy-agent
 Version: 0
 Architecture: all
 Maintainer: $maint
-Depends: python3
+Depends: python3, debconf (>= 0.5) | debconf-2.0
 Section: admin
 Priority: optional
 Homepage: https://github.com/ykanello/OSV
@@ -55,30 +55,8 @@ Description: ocspy inventory agent
  ocspy server, which matches it against a live vulnerability feed.
  Run "sudo ocspy-agent-configure SERVER_URL TOKEN" to enable the hourly report.
 EOC
-cat > "$t/DEBIAN/postinst" <<'EOC'
-#!/bin/sh
-set -e
-if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
-  systemctl daemon-reload || true
-  echo "ocspy-agent installed. Next: sudo ocspy-agent-configure https://SERVER:8443 TOKEN --pin-sha256 FINGERPRINT"
-fi
-exit 0
-EOC
-cat > "$t/DEBIAN/prerm" <<'EOC'
-#!/bin/sh
-set -e
-if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
-  systemctl disable --now ocspy-agent.timer >/dev/null 2>&1 || true
-fi
-exit 0
-EOC
-cat > "$t/DEBIAN/postrm" <<'EOC'
-#!/bin/sh
-set -e
-[ "$1" = purge ] && rm -f /etc/ocspy/agent.env && rmdir --ignore-fail-on-non-empty /etc/ocspy 2>/dev/null
-[ -d /run/systemd/system ] && systemctl daemon-reload || true
-exit 0
-EOC
+install -m 755 "$here/agent/config" "$here/agent/postinst" "$here/agent/prerm" "$here/agent/postrm" "$t/DEBIAN/"
+install -m 644 "$here/agent/templates" "$t/DEBIAN/templates"
 docs ocspy-agent "$t"; finish ocspy-agent "$t"
 
 # ---------------------------------------------------------------- server
@@ -94,7 +72,7 @@ Package: ocspy-server
 Version: 0
 Architecture: all
 Maintainer: $maint
-Depends: python3, python3 (>= 3.11) | python3-tomli, openssl
+Depends: python3, python3 (>= 3.11) | python3-tomli, openssl, debconf (>= 0.5) | debconf-2.0
 Recommends: ocspy-agent
 Section: admin
 Priority: optional
@@ -104,57 +82,7 @@ Description: software inventory server with live vulnerability alerts
  for Windows programs) vulnerability streams and raises alerts - web UI, Atom
  feed, webhook/SMTP notifications. Python standard library + SQLite only.
 EOC
-cat > "$t/DEBIAN/postinst" <<'EOC'
-#!/bin/sh
-set -e
-if [ "$1" = configure ]; then
-  if [ ! -e /etc/ocspy/ocspy.toml ]; then
-    umask 077
-    mkdir -p /etc/ocspy
-    tok=$(python3 -m ocspy token); pw=$(python3 -m ocspy token | cut -c1-24)
-    sed -e "s|CHANGE-ME|$tok|" -e "s|^admin_password = \"\"|admin_password = \"$pw\"|" \
-        -e 's|^db = .*|db = "/var/lib/ocspy/ocspy.db"|' \
-        -e 's|^# tls_cert = .*|tls_cert = "$CREDENTIALS_DIRECTORY/tls.crt"|' -e 's|^# tls_key = .*|tls_key = "$CREDENTIALS_DIRECTORY/tls.key"|' \
-        -e 's|^listen = .*|listen = "0.0.0.0:8443"|' \
-        /usr/share/ocspy/ocspy.example.toml > /etc/ocspy/ocspy.toml
-    chmod 600 /etc/ocspy/ocspy.toml
-    fp=
-    if [ ! -e /etc/ocspy/tls.crt ]; then
-      python3 -m ocspy gencert --dir /etc/ocspy --cn "$(hostname -f 2>/dev/null || hostname)" >/dev/null && fp=$(python3 -m ocspy fingerprint --cert /etc/ocspy/tls.crt)
-    fi
-    echo "ocspy-server: generated /etc/ocspy/ocspy.toml (agent token + web admin password, root-only)"
-    echo "  and a self-signed TLS certificate /etc/ocspy/tls.crt (TLS 1.3 only). Listening on https://0.0.0.0:8443"
-    echo "  Web UI: user 'admin', password in /etc/ocspy/ocspy.toml (browsers will warn about the self-signed certificate;"
-    echo "  put your own certificate in /etc/ocspy/tls.crt + tls.key and restart to avoid that)."
-    echo "  Enroll a machine (pins this server's certificate):"
-    echo "    sudo ocspy-agent-configure https://$(hostname -f 2>/dev/null || hostname):8443 TOKEN --pin-sha256 $fp"
-    echo "  TOKEN: sudo grep agent_token /etc/ocspy/ocspy.toml"
-  fi
-  command -v py3compile >/dev/null 2>&1 && py3compile -p ocspy-server || true
-  if [ -d /run/systemd/system ]; then
-    systemctl daemon-reload || true
-    systemctl enable ocspy-server >/dev/null 2>&1 || true
-    systemctl restart ocspy-server || echo "ocspy-server failed to start: journalctl -u ocspy-server" >&2
-  fi
-fi
-exit 0
-EOC
-cat > "$t/DEBIAN/prerm" <<'EOC'
-#!/bin/sh
-set -e
-if [ "$1" = remove ] && [ -d /run/systemd/system ]; then systemctl disable --now ocspy-server >/dev/null 2>&1 || true; fi
-command -v py3clean >/dev/null 2>&1 && py3clean -p ocspy-server || true
-exit 0
-EOC
-cat > "$t/DEBIAN/postrm" <<'EOC'
-#!/bin/sh
-set -e
-if [ "$1" = purge ]; then
-  rm -f /etc/ocspy/ocspy.toml; rmdir --ignore-fail-on-non-empty /etc/ocspy 2>/dev/null || true
-  rm -rf /var/lib/private/ocspy /var/lib/ocspy
-fi
-[ -d /run/systemd/system ] && systemctl daemon-reload || true
-exit 0
-EOC
+install -m 755 "$here/server/config" "$here/server/postinst" "$here/server/prerm" "$here/server/postrm" "$t/DEBIAN/"
+install -m 644 "$here/server/templates" "$t/DEBIAN/templates"
 finish ocspy-server "$t"
 ( cd "$out" && sha256sum *.deb > SHA256SUMS )

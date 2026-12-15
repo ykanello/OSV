@@ -1,0 +1,11 @@
+#!/bin/sh
+# debconf questions for ocspy-server (also asked from postinst when dpkg -i bypassed this script)
+set -e
+. /usr/share/debconf/confmodule
+db_input high ocspy-server/enable_tls || true
+db_go || true
+db_input high ocspy-server/listen_address || true
+db_input high ocspy-server/listen_port || true
+db_input high ocspy-server/cert_names || true
+db_go || true
+exit 0

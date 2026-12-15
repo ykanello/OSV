@@ -88,6 +88,42 @@ enroll command including the certificate pin. Replace `/etc/ocspy/tls.crt` + `tl
 (needs only `dpkg-deb`); CI builds them on every push, installs them in Debian/Ubuntu containers, and attaches them to
 a GitHub release when you push a `v*` tag.
 
+### Install prompts and unattended installs
+Both packages ask their questions through debconf, so the same answers can be given interactively, preseeded for
+unattended installs, or changed later with `dpkg-reconfigure`:
+
+| Package | Question | Default |
+|---|---|---|
+| `ocspy-server` | `ocspy-server/enable_tls` (boolean) | `true` |
+| | `ocspy-server/listen_address` | `0.0.0.0` |
+| | `ocspy-server/listen_port` | `8443` |
+| | `ocspy-server/cert_names` extra DNS names/IPs for the certificate (comma/space separated; host name, current IPs, `localhost` are always included) | empty |
+| `ocspy-agent` | `ocspy-agent/server_url` (empty = enrol later) | empty |
+| | `ocspy-agent/token` (password) | - |
+| | `ocspy-agent/pin` server certificate SHA-256 (asked for `https://` URLs) | empty |
+| | `ocspy-agent/extra_args` e.g. `--scan /srv` | empty |
+
+    # server, fully unattended
+    cat <<EOF | sudo debconf-set-selections
+    ocspy-server ocspy-server/listen_port string 9443
+    ocspy-server ocspy-server/cert_names string inventory.example.org, 203.0.113.10
+    EOF
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./ocspy-server_0.1.0-1_all.deb
+
+    # every client (token + fingerprint come from the server install output / /etc/ocspy/ocspy.toml)
+    cat <<EOF | sudo debconf-set-selections
+    ocspy-agent ocspy-agent/server_url string https://inventory.example.org:9443
+    ocspy-agent ocspy-agent/token password TOKEN
+    ocspy-agent ocspy-agent/pin string FINGERPRINT
+    EOF
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./ocspy-agent_0.1.0-1_all.deb
+
+Notes: answers are applied on first install and on `dpkg-reconfigure`, never on a plain upgrade (so manual edits to
+`/etc/ocspy/ocspy.toml` survive). Changing the certificate names regenerates the certificate, so pinned agents need
+the new fingerprint. The agent token is erased from the debconf database after enrolment, but your preseed file/script
+contains it - treat it as a secret (config-management secrets, not a world-readable cloud-init). `packaging/deb/test-install.sh`
+exercises all of this and runs in CI on Debian 12/13 and Ubuntu 22.04/24.04.
+
 ## systemd (Linux, without packages)
     sudo packaging/install.sh server    # copies to /opt/ocspy, config in /etc/ocspy/ocspy.toml, enables ocspy-server
     sudo packaging/install.sh agent     # then edit /etc/ocspy/agent.env and: systemctl enable --now ocspy-agent.timer
