@@ -9,6 +9,30 @@ A small rewrite of the OCS Inventory idea, centred on **software components and 
   modified advisory against what is installed, and raises an alert per (host, component, advisory).
   Alerts auto-resolve when the package is upgraded/removed or the advisory is withdrawn.
 
+## Screenshots
+The web UI is plain server-rendered HTML (no JavaScript). The data shown is from a real run against an Ubuntu 24.04
+host with live OSV advisories, plus a made-up Windows host (`WS-ACCOUNTING-07`) and a demo 7-Zip CVE for the Windows pages.
+
+**Dashboard** - open alerts by severity, worst first, with the fixed-in version and an `ack` button:
+
+![Dashboard](docs/screenshots/dashboard.png)
+
+**Host page** - a Windows host with an NVD/CPE match (7-Zip 23.01, fixed in 24.07) and its installed software:
+
+![Windows host](docs/screenshots/host-windows.png)
+
+**Advisory detail** - one vulnerability and every installation it affects:
+
+![Advisory](docs/screenshots/vuln.png)
+
+**Windows mapping** - unmapped programs get a CPE vendor:product once, then are matched against NVD on every host:
+
+![Windows to CPE mapping](docs/screenshots/cpe-mapping.png)
+
+**Feed status** - stream cursor, last run and errors per ecosystem, plus a "sync now" button:
+
+![Feed status](docs/screenshots/feeds.png)
+
 ## Quick start
     python -m ocspy token                      # -> agent token
     cp ocspy.example.toml ocspy.toml           # set agent_token, admin_password, webhooks...
