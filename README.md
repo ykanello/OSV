@@ -1,6 +1,26 @@
 # ocspy
 
-A small rewrite of the OCS Inventory idea, centred on **software components and their vulnerabilities**.
+ocspy is a software inventory and vulnerability tracking tool inspired by [OCS Inventory](https://ocsinventory-ng.org),
+rebuilt around **software components and their vulnerabilities**.
+
+## Why
+
+Vulnerability scans are useful, but they depend on knowing what software is present. Across cloud VMs and small,
+short-lived servers, that picture is hard to maintain. Applications can also bundle libraries and modules that a
+network scan will never see. If a vulnerable component is hidden inside an application, teams may miss the affected
+hosts when deciding what to patch or whether an emergency change is needed.
+
+## What it does
+
+ocspy collects installed software locally, including packages and libraries found in selected application
+directories. It matches that inventory against continuously updated vulnerability advisories and tracks which hosts
+are affected as software is added, upgraded, or removed. The aim is to turn "Are we affected?" into a question teams
+can answer in minutes, quickly enough to prioritize remediation.
+
+It is an inventory-driven tool, not a network scanner: it only knows about what its agents report, and a match is as
+good as the advisory data and package names behind it (see the limits below).
+
+**In short**
 
 * Python 3.11+ standard library only - no pip install, no Perl, no MySQL, no JavaScript.
 * SQLite (WAL) in one file.
