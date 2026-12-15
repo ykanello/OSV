@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="ocspy agent" Language="1033" Version="@VERSION@" Manufacturer="ocspy"
+           UpgradeCode="6f1f0f5e-3b9a-4a56-9d0e-0c5b7e2a4d11">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
+             Description="ocspy software inventory agent"/>
+    <MajorUpgrade DowngradeErrorMessage="A newer version of the ocspy agent is already installed."/>
+    <Media Id="1" Cabinet="ocspy.cab" EmbedCab="yes"/>
+
+    <!-- msiexec /i ocspy-agent.msi /qn SERVER=https://host:8443 TOKEN=... PIN=<sha256> [SCAN="C:\apps;D:\srv"] -->
+    <Property Id="SERVER" Secure="yes"/>
+    <Property Id="TOKEN" Secure="yes"/>
+    <Property Id="PIN" Secure="yes"/>
+    <Property Id="SCAN" Secure="yes"/>
+    <Property Id="MsiHiddenProperties" Value="TOKEN"/>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="ocspy">
+          <Component Id="Scripts" Guid="a3b0c1d2-4e5f-4a6b-8c7d-9e0f1a2b3c4d" Win64="yes">
+            <File Id="agent" Name="ocspy-agent.ps1" Source="@SRC@/windows/ocspy-agent.ps1" KeyPath="yes"/>
+            <File Id="configure" Name="ocspy-configure.ps1" Source="@SRC@/packaging/msi/ocspy-configure.ps1"/>
+          </Component>
+          <Component Id="Settings" Guid="b4c1d2e3-5f60-4b7c-9d8e-0f1a2b3c4d5e" Win64="yes">
+            <RegistryKey Root="HKLM" Key="SOFTWARE\ocspy">
+              <RegistryValue Name="Server" Type="string" Value="[SERVER]"/>
+              <RegistryValue Name="Token" Type="string" Value="[TOKEN]"/>
+              <RegistryValue Name="Pin" Type="string" Value="[PIN]"/>
+              <RegistryValue Name="Scan" Type="string" Value="[SCAN]"/>
+              <RegistryValue Name="Version" Type="string" Value="@VERSION@" KeyPath="yes"/>
+            </RegistryKey>
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <!-- elevated, as SYSTEM: write the config, register the hourly task, send the first report -->
+    <CustomAction Id="SetPS" Property="PSEXE" Value="[System64Folder]WindowsPowerShell\v1.0\powershell.exe"/>
+    <CustomAction Id="Configure" Property="PSEXE" Execute="deferred" Impersonate="no" Return="check"
+      ExeCommand="-NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]ocspy-configure.ps1&quot;"/>
+    <CustomAction Id="Unconfigure" Property="PSEXE" Execute="deferred" Impersonate="no" Return="ignore"
+      ExeCommand="-NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]ocspy-configure.ps1&quot; -Remove"/>
+
+    <InstallExecuteSequence>
+      <Custom Action="SetPS" Sequence="950"/>
+      <Custom Action="Unconfigure" Sequence="3400">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="Configure" Sequence="5100">NOT REMOVE</Custom>
+    </InstallExecuteSequence>
+
+    <Feature Id="Main" Title="ocspy agent" Level="1">
+      <ComponentRef Id="Scripts"/>
+      <ComponentRef Id="Settings"/>
+    </Feature>
+  </Product>
+</Wix>

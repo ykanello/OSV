@@ -30,6 +30,11 @@ def win(host, name, ver, pub=""):
 
 
 class Cpe(unittest.TestCase):
+    def test_anydesk_builtin(self):
+        import re
+        rules = [(re.compile(p), None, v, pr) for p, _, v, pr in cpe.BUILTIN]
+        self.assertEqual(cpe.resolve(rules, "AnyDesk", "philandro Software GmbH"), ("anydesk", "anydesk"))
+
     def test_normalise_and_parse(self):
         self.assertEqual(cpe.normalise("7-Zip 23.01 (x64)"), "7-zip")
         self.assertEqual(cpe.normalise("Mozilla Firefox (x64 en-US)"), "mozilla firefox")
@@ -45,6 +50,9 @@ class Cpe(unittest.TestCase):
         self.assertTrue(V.cpe_affected("3.1", r)[0])
         self.assertTrue(V.cpe_affected("0.5", r)[0])
         self.assertFalse(V.cpe_affected("3.2", r)[0])
+        r2 = [{"si": "9.0.0", "ee": "9.0.18"}]
+        self.assertTrue(V.cpe_affected("ad 9.0.17", r2)[0])    # registry text prefix
+        self.assertFalse(V.cpe_affected("ad 9.0.18", r2)[0])
         self.assertTrue(V.cpe_affected("23.01", [{}])[0])     # '*' with no bounds: every version
 
 

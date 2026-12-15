@@ -116,7 +116,16 @@ pinning by public key, so renewing a pinned certificate means re-enrolling agent
   NVD allows 5 requests/30 s without a key; set `[nvd] api_key` for 10x. Disable with `[nvd] enabled = false`.
   Limitations: CPE data is coarse (version ranges only, AND-configurations' OS half is ignored -> possible false
   positives), vendor/product naming is irregular (hence the manual map), and Windows itself/OS patches (KBs) are not covered.
-* The Windows collectors have **not been run on a real Windows machine** (none available when written) - try `-DryRun` first.
+* **MSI installer** (`ocspy-agent-VERSION.msi`, from the release page or `packaging/msi/build.sh` on Linux with `wixl`):
+  copies the agent to `C:\Program Files\ocspy`, writes the settings to `C:\ProgramData\ocspy\agent.json` (SYSTEM and
+  Administrators only), registers an hourly scheduled task running as SYSTEM, and sends the first report. Unattended:
+
+      msiexec /i ocspy-agent-0.1.0.msi /qn SERVER=https://inv:8443 TOKEN=SECRET PIN=SHA256HEX SCAN="C:\apps;D:\srv"
+
+  The token is hidden from the MSI log and is not left in the registry. Without `SERVER` it only installs the files; enrol later with
+  `powershell -File "C:\Program Files\ocspy\ocspy-configure.ps1" -Server ... -Token ... -PinSha256 ...`. Upgrading keeps the
+  enrolment; uninstalling removes the task and the settings. Logs: `msiexec /i ... /l*v install.log`.
+* The Windows collectors and the MSI have **not been run on a real Windows machine** (none available when written) - try `-DryRun` first.
 
 ## Debian / Ubuntu packages
 Two architecture-independent `.deb`s (Debian 12/13, Ubuntu 22.04/24.04; Python 3.11+, or 3.10 with `python3-tomli`):

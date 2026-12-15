@@ -23,6 +23,7 @@ BUILTIN = [
     (r"^openvpn", None, "openvpn", "openvpn"),
     (r"^winscp", None, "winscp", "winscp"),
     (r"^teamviewer", None, "teamviewer", "teamviewer"),
+    (r"^anydesk", None, "anydesk", "anydesk"),
     (r"^(microsoft )?visual studio code$", None, "microsoft", "visual_studio_code"),
     (r"^microsoft edge$", None, "microsoft", "edge_chromium"),
     (r"^adobe (acrobat )?reader", None, "adobe", "acrobat_reader"),

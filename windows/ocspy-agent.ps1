@@ -5,7 +5,14 @@
  TLS 1.3 needs Windows 11 / Server 2022+; older Windows falls back to 1.2, so set tls_min_version = "1.2" on the server for them.
  Schedule:  schtasks /Create /TN ocspy /SC HOURLY /RU SYSTEM /TR "powershell -NoProfile -ExecutionPolicy Bypass -File C:\ocspy\ocspy-agent.ps1 -Server ... -Token ..."
 #>
-param([string]$Server, [string]$Token = $env:OCSPY_TOKEN, [string[]]$Scan = @(), [string]$PinSha256 = $env:OCSPY_PIN, [switch]$DryRun)
+param([string]$Server, [string]$Token = $env:OCSPY_TOKEN, [string[]]$Scan = @(), [string]$PinSha256 = $env:OCSPY_PIN, [switch]$DryRun, [string]$ConfigFile)
+if ($ConfigFile) {   # written by the MSI / ocspy-configure.ps1 (JSON: server, token, pin, scan); explicit parameters still win
+  $c = Get-Content -Raw -LiteralPath $ConfigFile | ConvertFrom-Json
+  if (-not $Server) { $Server = $c.server }
+  if (-not $Token -or $Token -eq $env:OCSPY_TOKEN) { if ($c.token) { $Token = $c.token } }
+  if (-not $PinSha256) { $PinSha256 = $c.pin }
+  if (-not $Scan.Count -and $c.scan) { $Scan = @($c.scan) }
+}
 $ErrorActionPreference = 'SilentlyContinue'
 $pk = New-Object System.Collections.Generic.List[object]
 function Add-Pkg($n, $v, $src, $loc = '', $pub = '') { if ($n -and $v) { $pk.Add([ordered]@{name = "$n"; version = "$v"; source = $src; location = $loc; publisher = "$pub" }) } }
@@ -69,5 +76,11 @@ if ($PinSha256) {
     return ($h -eq $script:pin)
   }
 }
-Invoke-RestMethod -Method Post -Uri ($Server.TrimEnd('/') + '/api/inventory') -Body ([Text.Encoding]::UTF8.GetBytes($json)) `
-  -ContentType 'application/json' -Headers @{ Authorization = "Bearer $Token" } -TimeoutSec 120
+$ErrorActionPreference = 'Stop'
+try {
+  Invoke-RestMethod -Method Post -Uri ($Server.TrimEnd('/') + '/api/inventory') -Body ([Text.Encoding]::UTF8.GetBytes($json)) `
+    -ContentType 'application/json' -Headers @{ Authorization = "Bearer $Token" } -TimeoutSec 120
+} catch {
+  [Console]::Error.WriteLine("ocspy-agent: report failed: $($_.Exception.Message)")   # non-zero exit shows in Task Scheduler
+  exit 1
+}

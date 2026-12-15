@@ -312,6 +312,10 @@ def is_affected(eco, version, ranges, versions):
 def cpe_affected(version, matches):
     """NVD cpeMatch entries stored as dicts: {exact, si, se, ei, ee}. Returns (affected, fixed)."""
     hit, fixed = False, None
+    # registry DisplayVersion is free text ("ad 9.0.17", "v2.1"): compare from the first number on,
+    # otherwise the letters sort below every release and everything looks affected
+    num = re.search(r"\d", version or "")
+    version = version[num.start():] if num else version
     for m in matches:
         if m.get("exact") is not None:
             ok = generic_cmp(version, m["exact"]) == 0

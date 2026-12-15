@@ -138,7 +138,7 @@ def make_handler(cfg, dbfactory, sync_event):
                 return self._send(404, page("Not found", ""))
             al = db.execute(f"{ALERT_SQL} WHERE a.host_id=? AND a.status!='resolved' ORDER BY {SEV_SQL} DESC", (h["id"],)).fetchall()
             sw = [f'<tr><td>{e(r["name"])}</td><td>{e(r["version"])}</td><td>{e(r["source"])}</td><td><small>{e(r["location"])}</small></td>'
-                  f'<td>{"" if r["eco"] else "<small>not matchable</small>"}</td></tr>'
+                  f'<td>{"" if r["eco"] else ("<small>unmapped - <a href=/cpe>map it</a></small>" if r["source"] == "win" else "<small>not matchable</small>")}</td></tr>'
                   for r in db.execute("SELECT * FROM software WHERE host_id=? ORDER BY source,name", (h["id"],))]
             info = (f"<p>{e(h['os_pretty'] or '')} &middot; kernel {e(h['kernel'] or '')} &middot; {e(h['arch'] or '')} &middot; {h['cpus']} cpu &middot; "
                     f"{h['mem_mb']} MB &middot; {e(h['ip'] or '')}<br><small>advisory ecosystem: {e(h['ecosystem'] or 'unknown - OS not supported for matching')}"
