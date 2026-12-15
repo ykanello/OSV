@@ -92,4 +92,6 @@ a GitHub release when you push a `v*` tag.
     sudo packaging/install.sh server    # copies to /opt/ocspy, config in /etc/ocspy/ocspy.toml, enables ocspy-server
     sudo packaging/install.sh agent     # then edit /etc/ocspy/agent.env and: systemctl enable --now ocspy-agent.timer
 The server runs as a `DynamicUser` with a hardened sandbox, state in `/var/lib/ocspy`; the agent is a oneshot
-service fired hourly (randomised delay) by `ocspy-agent.timer`.
+service fired by `ocspy-agent.timer` (`OnCalendar=hourly`, `Persistent=true`, up to 10 min random delay): a run missed
+because the machine was off or asleep is made up at the first opportunity (right after boot / resume) - the systemd
+equivalent of anacron, so no anacron/cron entry is installed.

@@ -1,11 +1,14 @@
 [Unit]
-Description=Run the ocspy agent hourly
+Description=Run the ocspy agent hourly (catches up after downtime)
+Documentation=https://github.com/ykanello/OSV
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=1h
-RandomizedDelaySec=10min
+# Wall-clock schedule + Persistent=true: if the machine was off or asleep at the scheduled time, systemd records the
+# missed run (stamp in /var/lib/systemd/timers) and fires it as soon as the timer is started again, i.e. right after
+# boot. Persistent= has no effect on OnBootSec=/OnUnitActiveSec= timers, which is why those are not used.
+OnCalendar=hourly
 Persistent=true
+RandomizedDelaySec=10min
 
 [Install]
 WantedBy=timers.target
