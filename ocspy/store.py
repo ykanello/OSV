@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS alerts(
   UNIQUE(host_id,pkg,version,source,location,vuln_id));
 CREATE INDEX IF NOT EXISTS alerts_status ON alerts(status, id);
 CREATE INDEX IF NOT EXISTS alerts_pkg ON alerts(pkg, version, source, status);   -- Software page: open alerts per installed package
+CREATE INDEX IF NOT EXISTS alerts_vuln ON alerts(vuln_id, status);                -- Vulnerabilities page: open installs per advisory
 CREATE TABLE IF NOT EXISTS feed_state(
   base TEXT PRIMARY KEY, cursor TEXT, wanted TEXT, last_run TEXT, last_error TEXT, last_count INTEGER);
 CREATE TABLE IF NOT EXISTS cpe_map(
@@ -222,6 +223,29 @@ def resolve_host(conn, h, host_eco, ts):
             (host_id, vals["hostname"], vals["ip"], vals["arch"], vals["os_id"], vals["os_version"], vals["kernel"], vals["cpus"],
              vals["mem_mb"]))
     return host_id
+
+
+# One alert exists per installed binary package, so an advisory against the kernel repeats for linux-headers, linux-modules,
+# linux-tools, ... (about ten packages built from one source). The UI and notifications collapse them: one entry per
+# (host, source package, source version, install location, advisory). These fragments are shared by those queries.
+SRC_JOIN = ("LEFT JOIN software s ON s.host_id=a.host_id AND s.name=a.pkg AND s.version=a.version "
+            "AND s.source=a.source AND s.location=a.location")
+GROUP_EXPR = ("a.host_id, COALESCE(s.match_name,a.pkg), COALESCE(s.src_version,s.version,a.version), "
+              "a.source, a.location, a.vuln_id")
+GROUP_KEY = ("a.host_id||'|'||COALESCE(s.match_name,a.pkg)||'|'||COALESCE(s.src_version,s.version,a.version)"
+             "||'|'||a.source||'|'||a.location||'|'||a.vuln_id")
+
+
+def alert_group(conn, alert_id):
+    """Ids of all alerts collapsed together with `alert_id` (same group, same status)."""
+    return [r[0] for r in conn.execute(
+        f"""SELECT b.id FROM alerts a {SRC_JOIN}
+            JOIN alerts b ON b.host_id=a.host_id AND b.vuln_id=a.vuln_id AND b.source=a.source AND b.location=a.location
+                         AND b.status=a.status
+            LEFT JOIN software t ON t.host_id=b.host_id AND t.name=b.pkg AND t.version=b.version AND t.source=b.source
+                         AND t.location=b.location
+            WHERE a.id=? AND COALESCE(t.match_name,b.pkg)=COALESCE(s.match_name,a.pkg)
+              AND COALESCE(t.src_version,t.version,b.version)=COALESCE(s.src_version,s.version,a.version)""", (alert_id,))]
 
 
 def delete_host(conn, host_id):
