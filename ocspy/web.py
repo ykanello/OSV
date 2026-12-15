@@ -47,6 +47,34 @@ def alert_rows(rs, ack=True):
     return out
 
 
+def like_pat(text):
+    """LIKE pattern for a case-insensitive substring match; % _ and \\ in the input are literal."""
+    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def intval(x):
+    try:
+        return int(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def host_select(db, selected, name="host"):
+    opts = "".join(f'<option value="{r["id"]}"{" selected" if r["id"] == selected else ""}>{e(r["hostname"])}</option>'
+                   for r in db.execute("SELECT id,hostname FROM hosts ORDER BY hostname"))
+    return f'<select name={name}><option value="">all hosts</option>{opts}</select>'
+
+
+def sev_select(selected):
+    opts = "".join(f'<option{" selected" if x == selected else ""}>{x}</option>' for x in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"))
+    return f'<select name=severity><option value="">all severities</option>{opts}</select>'
+
+
+def qurl(path, **kw):
+    kw = {k: v for k, v in kw.items() if v not in (None, "")}
+    return path + ("?" + urllib.parse.urlencode(kw) if kw else "")
+
+
 ALERT_SQL = f"""SELECT a.*,h.hostname,v.summary,v.severity,v.cvss FROM alerts a JOIN hosts h ON h.id=a.host_id
                 JOIN vulns v ON v.id=a.vuln_id"""
 ALERT_HDR = ["Severity", "Host", "Installed", "Vulnerability", "Fixed in", "First seen", "Status"]
@@ -119,33 +147,56 @@ def make_handler(cfg, dbfactory, sync_event):
 
         def alerts(self, db, q):
             st = q.get("status", "open")
-            rows = db.execute(f"{ALERT_SQL} WHERE a.status=? ORDER BY {SEV_SQL} DESC, a.id DESC LIMIT 1000", (st,)).fetchall()
-            tabs = " | ".join(f'<a href="/alerts?status={x}">{x}</a>' for x in ("open", "acked", "resolved"))
+            host, pkg, sev = intval(q.get("host")), q.get("pkg", "").strip(), q.get("severity", "")
+            where, args = ["a.status=?"], [st]
+            if host is not None:
+                where.append("a.host_id=?")
+                args.append(host)
+            if pkg:
+                where.append("a.pkg LIKE ? ESCAPE '\\'")
+                args.append(like_pat(pkg))
+            if sev:
+                where.append("v.severity=?")
+                args.append(sev)
+            rows = db.execute(f"{ALERT_SQL} WHERE {' AND '.join(where)} ORDER BY {SEV_SQL} DESC, a.id DESC LIMIT 1000", args).fetchall()
+            keep = {"host": host, "pkg": pkg, "severity": sev}
+            tabs = " | ".join(f'<a href="{e(qurl("/alerts", status=x, **keep))}">{x}</a>' for x in ("open", "acked", "resolved"))
+            clear = f' <a href="{e(qurl("/alerts", status=st))}">clear</a>' if (host is not None or pkg or sev) else ""
+            form = (f'<form method=get action=/alerts><input type=hidden name=status value="{e(st)}">{host_select(db, host)} '
+                    f'<input name=pkg value="{e(pkg)}" placeholder="package contains"> {sev_select(sev)} <button>filter</button>{clear}</form>')
+            shown = f"<p><small>{len(rows)} shown{' (limit 1000)' if len(rows) == 1000 else ''}</small></p>"
             self._send(200, page(f"Alerts ({st})", f"<p>{tabs} &middot; <a href='/alerts.atom'>atom</a> &middot; <a href='/api/alerts'>json</a></p>"
-                                 + table(ALERT_HDR, alert_rows(rows))))
+                                 + form + shown + table(ALERT_HDR, alert_rows(rows))))
 
         def hosts(self, db, q):
             rows = [f'<tr><td><a href="/host?id={r["id"]}">{e(r["hostname"])}</a></td><td>{e(r["os_pretty"] or "")}</td>'
-                    f'<td>{e(r["ip"] or "")}</td><td class=n>{r["pkgs"]}</td><td class=n>{r["open_alerts"]}</td><td>{e(r["last_seen"])}</td></tr>'
+                    f'<td>{e(r["ip"] or "")}</td><td class=n>{r["pkgs"]}</td><td class=n><a href="/alerts?host={r["id"]}">{r["open_alerts"]}</a></td><td>{e(r["last_seen"])}</td>'
+                    f'<td><a href="/host/delete?id={r["id"]}">delete</a></td></tr>'
                     for r in db.execute("""SELECT h.*,(SELECT COUNT(*) FROM software WHERE host_id=h.id) pkgs,
                          (SELECT COUNT(*) FROM alerts WHERE host_id=h.id AND status='open') open_alerts
                          FROM hosts h ORDER BY open_alerts DESC, hostname""")]
-            self._send(200, page("Hosts", table(["Host", "OS", "IP", "Components", "Open alerts", "Last seen"], rows)))
+            self._send(200, page("Hosts", table(["Host", "OS", "IP", "Components", "Open alerts", "Last seen", ""], rows)))
 
         def host(self, db, q):
             h = db.execute("SELECT * FROM hosts WHERE id=?", (q.get("id", 0),)).fetchone()
             if not h:
                 return self._send(404, page("Not found", ""))
             al = db.execute(f"{ALERT_SQL} WHERE a.host_id=? AND a.status!='resolved' ORDER BY {SEV_SQL} DESC", (h["id"],)).fetchall()
-            sw = [f'<tr><td>{e(r["name"])}</td><td>{e(r["version"])}</td><td>{e(r["source"])}</td><td><small>{e(r["location"])}</small></td>'
+            flt = q.get("q", "").strip()
+            sw = [f'<tr><td><a href="/software?name={urllib.parse.quote(r["name"])}">{e(r["name"])}</a></td><td>{e(r["version"])}</td><td>{e(r["source"])}</td><td><small>{e(r["location"])}</small></td>'
                   f'<td>{"" if r["eco"] else ("<small>unmapped - <a href=/cpe>map it</a></small>" if r["source"] == "win" else "<small>not matchable</small>")}</td></tr>'
-                  for r in db.execute("SELECT * FROM software WHERE host_id=? ORDER BY source,name", (h["id"],))]
+                  for r in db.execute("SELECT * FROM software WHERE host_id=? AND name LIKE ? ESCAPE '\\' ORDER BY source,name",
+                                      (h["id"], like_pat(flt)))]
+            hid = h["id"]
+            clear = f" <a href=/host?id={hid}>clear</a>" if flt else ""
+            swform = (f'<form method=get action=/host><input type=hidden name=id value="{hid}">'
+                      f'<input name=q value="{e(flt)}" placeholder="package contains"> <button>filter</button>{clear}</form>')
             info = (f"<p>{e(h['os_pretty'] or '')} &middot; kernel {e(h['kernel'] or '')} &middot; {e(h['arch'] or '')} &middot; {h['cpus']} cpu &middot; "
                     f"{h['mem_mb']} MB &middot; {e(h['ip'] or '')}<br><small>advisory ecosystem: {e(h['ecosystem'] or 'unknown - OS not supported for matching')}"
                     f" &middot; last seen {e(h['last_seen'])}</small></p>")
             info += f'<p><a href="/host/delete?id={h["id"]}">Delete this host</a></p>'
             self._send(200, page(h["hostname"], info + "<h4>Vulnerable components</h4>" + table(ALERT_HDR, alert_rows(al))
-                                 + "<h4>Installed software</h4>" + table(["Name", "Version", "Source", "Location", ""], sw)))
+                                 + f"<h4>Installed software ({len(sw)})</h4>" + swform + table(["Name", "Version", "Source", "Location", ""], sw)))
 
         def host_delete(self, db, q):
             h = db.execute("SELECT * FROM hosts WHERE id=?", (q.get("id", 0),)).fetchone()
@@ -159,21 +210,33 @@ def make_handler(cfg, dbfactory, sync_event):
                 f'<button>Yes, delete</button></form> <a href="/host?id={h["id"]}">Cancel</a>')))
 
         def software(self, db, q):
-            name, like = q.get("name"), q.get("q", "")
+            name, flt = q.get("name"), q.get("q", "").strip()
+            host, vuln_only = intval(q.get("host")), q.get("vuln") == "1"
             if name:
                 rows = [f'<tr><td><a href="/host?id={r["host_id"]}">{e(r["hostname"])}</a></td><td>{e(r["version"])}</td><td>{e(r["source"])}</td>'
                         f'<td><small>{e(r["location"])}</small></td><td>{r["open_alerts"]}</td></tr>'
                         for r in db.execute("""SELECT s.*,h.hostname,(SELECT COUNT(*) FROM alerts a WHERE a.host_id=s.host_id AND a.pkg=s.name
                              AND a.version=s.version AND a.source=s.source AND a.location=s.location AND a.status='open') open_alerts
                              FROM software s JOIN hosts h ON h.id=s.host_id WHERE s.name=? ORDER BY s.version, h.hostname""", (name,))]
-                return self._send(200, page(f"Software: {name}", table(["Host", "Version", "Source", "Location", "Open alerts"], rows)))
+                nav = f'<p><a href="{e(qurl("/alerts", pkg=name))}">alerts for this package</a> &middot; <a href="/software">all software</a></p>'
+                return self._send(200, page(f"Software: {name}", nav + table(["Host", "Version", "Source", "Location", "Open alerts"], rows)))
+            where, args = ["s.name LIKE ? ESCAPE '\\'"], [like_pat(flt)]
+            if host is not None:
+                where.append("s.host_id=?")
+                args.append(host)
+            scope = " AND a.host_id=s.host_id" if host is not None else ""
+            having = " HAVING vulnerable>0" if vuln_only else ""
             rows = [f'<tr><td><a href="/software?name={urllib.parse.quote(r["name"])}">{e(r["name"])}</a></td><td>{e(r["version"])}</td>'
                     f'<td>{e(r["source"])}</td><td class=n>{r["hosts"]}</td><td class=n>{r["vulnerable"] or ""}</td></tr>'
-                    for r in db.execute("""SELECT name,version,source,COUNT(DISTINCT host_id) hosts,
-                         (SELECT COUNT(DISTINCT a.vuln_id) FROM alerts a WHERE a.pkg=s.name AND a.version=s.version AND a.source=s.source AND a.status='open') vulnerable
-                         FROM software s WHERE name LIKE ? GROUP BY name,version,source ORDER BY vulnerable DESC, name LIMIT 2000""",
-                                         (f"%{like}%",))]
-            form = f'<form><input name=q value="{e(like)}" placeholder="filter by name"> <button>search</button></form>'
+                    for r in db.execute(f"""SELECT name,version,source,COUNT(DISTINCT host_id) hosts,
+                         (SELECT COUNT(DISTINCT a.vuln_id) FROM alerts a WHERE a.pkg=s.name AND a.version=s.version AND a.source=s.source
+                            AND a.status='open'{scope}) vulnerable
+                         FROM software s WHERE {' AND '.join(where)} GROUP BY name,version,source{having}
+                         ORDER BY vulnerable DESC, name LIMIT 2000""", args)]
+            clear = ' <a href="/software">clear</a>' if (flt or host is not None or vuln_only) else ""
+            form = (f'<form method=get action=/software><input name=q value="{e(flt)}" placeholder="package contains"> {host_select(db, host)} '
+                    f'<label><input type=checkbox name=vuln value=1{" checked" if vuln_only else ""}> vulnerable only</label> '
+                    f'<button>search</button>{clear}</form>')
             self._send(200, page("Software", form + table(["Name", "Version", "Source", "Hosts", "Open vulns"], rows)))
 
         def vulns(self, db, q):
