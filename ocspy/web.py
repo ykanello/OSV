@@ -10,10 +10,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import cpe as C
 from . import store, tlsutil
 
-CSS = """body{font:14px/1.4 system-ui,sans-serif;margin:0 auto;max-width:1100px;padding:0 1em;color:#222}
-nav a{margin-right:1em}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:3px 6px;text-align:left;vertical-align:top}
-th{background:#f4f4f4}.CRITICAL{background:#f5b7b1}.HIGH{background:#fad7a0}.MEDIUM{background:#fcf3cf}.LOW{background:#d6eaf8}
-.resolved{color:#888}.n{text-align:right}form{display:inline}input,button{font:inherit}small{color:#666}"""
+# Grafana palette: red / orange / yellow / blue, neutral gray for unknown, Grafana primary blue for links.
+SEV_COLOR = {"CRITICAL": "#F2495C", "HIGH": "#FF9830", "MEDIUM": "#FADE2A", "LOW": "#5794F2", "UNKNOWN": "#9FA7B3"}
+SEV_TINT = {"CRITICAL": "242,73,92", "HIGH": "255,152,48", "MEDIUM": "250,222,42", "LOW": "87,148,242", "UNKNOWN": "159,167,179"}
+
+CSS = ("""body{font:14px/1.4 system-ui,sans-serif;margin:0 auto;max-width:1100px;padding:0 1em;color:#202226}
+a{color:#3871DC}nav a{margin-right:1em}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:3px 6px;text-align:left;vertical-align:top}
+th{background:#f4f5f5}"""
+       + "".join(f".{k}{{background:rgba({v},.28)}}" for k, v in SEV_TINT.items())
+       + """.resolved{color:#888}.n{text-align:right}form{display:inline}input,button{font:inherit}small{color:#666}
+.sev{display:inline-block;padding:0 .5em;border-radius:3px}svg.chart{width:100%;max-width:640px;height:auto;display:block;margin:.5em 0}
+svg.chart text{font:13px system-ui,sans-serif;fill:#202226}svg.chart .v{font-weight:600}svg.chart .ax{stroke:#c7c9cc;stroke-width:1}""")
 
 SEV_SQL = "CASE v.severity WHEN 'CRITICAL' THEN 4 WHEN 'HIGH' THEN 3 WHEN 'MEDIUM' THEN 2 WHEN 'LOW' THEN 1 ELSE 0 END"
 
@@ -73,6 +80,27 @@ def sev_select(selected):
 def qurl(path, **kw):
     kw = {k: v for k, v in kw.items() if v not in (None, "")}
     return path + ("?" + urllib.parse.urlencode(kw) if kw else "")
+
+
+def sev_chart(by):
+    """Open alerts per severity as horizontal bars (inline SVG, no JavaScript). Each bar links to the filtered alert list."""
+    order = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")
+    if not any(by.get(k, 0) for k in order):
+        return "<p><i>No open alerts.</i></p>"
+    top, row, thick, x0, span = max(by.get(k, 0) for k in order), 32, 20, 96, 440
+    out = [f'<svg class=chart viewBox="0 0 640 {row * len(order) + 4}" role=img aria-label="Open alerts by severity">']
+    for i, k in enumerate(order):
+        n, y = by.get(k, 0), 4 + i * row
+        w = round(n / top * span)
+        out.append(f'<a href="{e(qurl("/alerts", status="open", severity=k))}"><title>{k}: {n} open alerts</title>'
+                   f'<rect x=0 y={y} width=640 height={row} fill=transparent />'
+                   f'<text x=0 y={y + 15}>{k.capitalize()}</text>')
+        if w:
+            r = min(4, w)
+            out.append(f'<path fill="{SEV_COLOR[k]}" d="M{x0},{y + 2}h{w - r}a{r},{r} 0 0 1 {r},{r}v{thick - 2 * r}a{r},{r} 0 0 1 -{r},{r}h-{w - r}z" />')
+        out.append(f'<text class=v x={x0 + w + 8} y={y + 15}>{n}</text></a>')
+    out.append(f'<line class=ax x1={x0} y1=2 x2={x0} y2={row * len(order) + 2} /></svg>')
+    return "".join(out)
 
 
 ALERT_SQL = f"""SELECT a.*,h.hostname,v.summary,v.severity,v.cvss FROM alerts a JOIN hosts h ON h.id=a.host_id
@@ -137,12 +165,12 @@ def make_handler(cfg, dbfactory, sync_event):
             c = lambda sql: db.execute(sql).fetchone()[0]
             by = {r[0]: r[1] for r in db.execute(
                 "SELECT v.severity,COUNT(*) FROM alerts a JOIN vulns v ON v.id=a.vuln_id WHERE a.status='open' GROUP BY 1")}
-            sev = " &middot; ".join(f'<span class="{k}">&nbsp;{k}: {by.get(k, 0)}&nbsp;</span>'
+            sev = " &middot; ".join(f'<span class="sev {k}">{k}: {by.get(k, 0)}</span>'
                                     for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"))
             top = db.execute(f"{ALERT_SQL} WHERE a.status='open' ORDER BY {SEV_SQL} DESC, COALESCE(v.cvss,0) DESC, a.id DESC LIMIT 25").fetchall()
             body = (f"<p>{c('SELECT COUNT(*) FROM hosts')} hosts &middot; {c('SELECT COUNT(*) FROM software')} installed components "
                     f"&middot; {c('SELECT COUNT(DISTINCT name) FROM software')} distinct &middot; {c('SELECT COUNT(*) FROM vulns')} relevant advisories</p>"
-                    f"<p>Open alerts: {sev}</p>" + table(ALERT_HDR, alert_rows(top)) + '<p><a href="/alerts">all alerts</a></p>')
+                    f"<p>Open alerts: {sev}</p>" + sev_chart(by) + table(ALERT_HDR, alert_rows(top)) + '<p><a href="/alerts">all alerts</a></p>')
             self._send(200, page("Dashboard", body))
 
         def alerts(self, db, q):
