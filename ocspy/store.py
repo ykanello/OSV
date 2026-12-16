@@ -1,9 +1,11 @@
 """SQLite schema, inventory ingestion, vulnerability ingestion and matching."""
+import hashlib
 import json
 import math
 import re
+import secrets
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import cpe as C
 from . import versions as V
@@ -44,6 +46,12 @@ CREATE TABLE IF NOT EXISTS cpe_map(
   source TEXT NOT NULL, UNIQUE(pattern,vendor,product));
 CREATE TABLE IF NOT EXISTS cpe_tried(norm TEXT PRIMARY KEY, tried TEXT);
 CREATE TABLE IF NOT EXISTS tracked(eco TEXT, package TEXT, synced TEXT, PRIMARY KEY(eco, package));
+CREATE TABLE IF NOT EXISTS agent_tokens(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT UNIQUE NOT NULL,
+  host_id INTEGER REFERENCES hosts(id) ON DELETE CASCADE,   -- NULL: for a new host, bound by its first report
+  created TEXT NOT NULL, expires TEXT NOT NULL,             -- expires only applies until the first use
+  used TEXT);
+CREATE INDEX IF NOT EXISTS agent_tokens_host ON agent_tokens(host_id);
 """
 
 OS_SOURCES = ("dpkg", "rpm", "apk")
@@ -185,6 +193,75 @@ def match_software(conn, rows):
     return n
 
 
+# ------------------------------------------------------------ per-host agent tokens
+TOKEN_PREFIX = "oct_"
+TOKEN_TTL_HOURS = 24
+# hosts that have reported with their own token: nothing but that token may change or delete them through the agent API
+LOCKED = "(SELECT host_id FROM agent_tokens WHERE used IS NOT NULL AND host_id IS NOT NULL)"
+
+
+class ReportRefused(Exception):
+    """An inventory report that its token is not allowed to make."""
+
+
+def _hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def is_locked(conn, host_id):
+    return conn.execute(f"SELECT ? IN {LOCKED}", (host_id,)).fetchone()[0] == 1
+
+
+def issue_token(conn, host_id=None):
+    """Create a token for an existing host, or (host_id=None) for a host that does not exist yet.
+    Returns the token; only its hash is stored. A token already in use keeps working until the new one is first used."""
+    token = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    t = datetime.now(timezone.utc)
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    with conn:
+        conn.execute("DELETE FROM agent_tokens WHERE used IS NULL AND expires<=?", (t.strftime(fmt),))
+        if host_id is not None:      # at most one pending token per host
+            conn.execute("DELETE FROM agent_tokens WHERE used IS NULL AND host_id=?", (host_id,))
+        conn.execute("INSERT INTO agent_tokens(hash,host_id,created,expires) VALUES(?,?,?,?)",
+                     (_hash(token), host_id, t.strftime(fmt), (t + timedelta(hours=TOKEN_TTL_HOURS)).strftime(fmt)))
+    return token
+
+
+def revoke_tokens(conn, host_id):
+    with conn:
+        conn.execute("DELETE FROM agent_tokens WHERE host_id=?", (host_id,))
+
+
+def resolve_token_host(conn, token, h, host_eco, ts):
+    """The host row a per-host token writes to. Unlike resolve_host, nothing the report claims (hostname, machine_id, ip)
+    can select, merge or delete another row."""
+    t = conn.execute("SELECT * FROM agent_tokens WHERE hash=?", (_hash(token),)).fetchone()
+    if not t or (not t["used"] and t["expires"] <= ts):
+        raise ReportRefused("bad token (unknown, revoked or expired)")
+    vals = {**{k: h.get(k) for k in HOST_FIELDS}, "eco": host_eco, "ts": ts, "mid": h.get("machine_id") or None}
+    host_id = t["host_id"]
+    if vals["mid"] and conn.execute("SELECT 1 FROM hosts WHERE machine_id=? AND id IS NOT ?", (vals["mid"], host_id)).fetchone():
+        vals["mid"] = None
+    holder = conn.execute("SELECT id FROM hosts WHERE hostname=?", (vals["hostname"],)).fetchone()
+    if host_id is None:
+        if holder:
+            raise ReportRefused("a host with this name already exists; issue the token from that host's page")
+        host_id = conn.execute(
+            """INSERT INTO hosts(hostname,os_id,os_version,os_pretty,kernel,arch,ip,cpus,mem_mb,ecosystem,first_seen,last_seen,machine_id)
+               VALUES(:hostname,:os_id,:os_version,:os_pretty,:kernel,:arch,:ip,:cpus,:mem_mb,:eco,:ts,:ts,:mid)""", vals).lastrowid
+    else:
+        if holder and holder["id"] != host_id:      # renamed to a name that is taken: keep the old name
+            vals["hostname"] = conn.execute("SELECT hostname FROM hosts WHERE id=?", (host_id,)).fetchone()[0]
+        conn.execute(
+            """UPDATE hosts SET hostname=:hostname,os_id=:os_id,os_version=:os_version,os_pretty=:os_pretty,kernel=:kernel,
+                 arch=:arch,ip=:ip,cpus=:cpus,mem_mb=:mem_mb,ecosystem=:eco,last_seen=:ts,
+                 machine_id=COALESCE(:mid,machine_id) WHERE id=:id""", {**vals, "id": host_id})
+    if not t["used"]:
+        conn.execute("UPDATE agent_tokens SET used=?, host_id=? WHERE id=?", (ts, host_id, t["id"]))
+        conn.execute("DELETE FROM agent_tokens WHERE host_id=? AND id<?", (host_id, t["id"]))   # rotation: retire the old one
+    return host_id
+
+
 HOST_FIELDS = ("hostname", "os_id", "os_version", "os_pretty", "kernel", "arch", "ip", "cpus", "mem_mb")
 
 
@@ -201,6 +278,9 @@ def resolve_host(conn, h, host_eco, ts):
         row = conn.execute("SELECT id FROM hosts WHERE machine_id=? ORDER BY last_seen DESC", (vals["mid"],)).fetchone()
     if not row:
         row = conn.execute("SELECT id FROM hosts WHERE hostname=?", (vals["hostname"],)).fetchone()
+    named = conn.execute("SELECT id FROM hosts WHERE hostname=?", (vals["hostname"],)).fetchone()
+    if any(r and is_locked(conn, r["id"]) for r in (row, named)):
+        raise ReportRefused("this host has its own token; the shared agent_token cannot report for it")
     if row:
         # free the name if another row holds it (it is a duplicate of this machine)
         conn.execute("DELETE FROM hosts WHERE hostname=? AND id!=?", (vals["hostname"], row["id"]))
@@ -214,10 +294,10 @@ def resolve_host(conn, h, host_eco, ts):
             """INSERT INTO hosts(hostname,os_id,os_version,os_pretty,kernel,arch,ip,cpus,mem_mb,ecosystem,first_seen,last_seen,machine_id)
                VALUES(:hostname,:os_id,:os_version,:os_pretty,:kernel,:arch,:ip,:cpus,:mem_mb,:eco,:ts,:ts,:mid)""", vals).lastrowid
     if vals["mid"]:
-        conn.execute("DELETE FROM hosts WHERE machine_id=? AND id!=?", (vals["mid"], host_id))
+        conn.execute(f"DELETE FROM hosts WHERE machine_id=? AND id!=? AND id NOT IN {LOCKED}", (vals["mid"], host_id))
     if vals["ip"]:
         conn.execute(
-            """DELETE FROM hosts WHERE id!=? AND machine_id IS NULL AND hostname!=? AND ip=? AND IFNULL(arch,'')=IFNULL(?,'')
+            f"""DELETE FROM hosts WHERE id!=? AND id NOT IN {LOCKED} AND machine_id IS NULL AND hostname!=? AND ip=? AND IFNULL(arch,'')=IFNULL(?,'')
                  AND IFNULL(os_id,'')=IFNULL(?,'') AND IFNULL(os_version,'')=IFNULL(?,'') AND IFNULL(kernel,'')=IFNULL(?,'')
                  AND IFNULL(cpus,-1)=IFNULL(?,-1) AND IFNULL(mem_mb,-1)=IFNULL(?,-1)""",
             (host_id, vals["hostname"], vals["ip"], vals["arch"], vals["os_id"], vals["os_version"], vals["kernel"], vals["cpus"],
@@ -254,12 +334,15 @@ def delete_host(conn, host_id):
         return conn.execute("DELETE FROM hosts WHERE id=?", (host_id,)).rowcount > 0
 
 
-def ingest_inventory(conn, rep):
+def ingest_inventory(conn, rep, token=None):
+    """Store one report. token: the per-host token it was sent with; None = the shared agent_token.
+    Raises ReportRefused (and changes nothing) if that token may not report for this host."""
     h = rep["host"]
     host_eco = host_ecosystem(h)
     ts = now()
     with conn:
-        host_id = resolve_host(conn, h, host_eco, ts)
+        conn.execute("BEGIN IMMEDIATE")      # the token/lock checks and the writes they allow are one transaction
+        host_id = resolve_token_host(conn, token, h, host_eco, ts) if token else resolve_host(conn, h, host_eco, ts)
         rules = C.load_rules(conn)
         incoming = {}
         for p in rep.get("packages", []):

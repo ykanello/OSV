@@ -1,7 +1,7 @@
 [server]
 listen = "0.0.0.0:8080"
 db = "ocspy.db"
-agent_token = "CHANGE-ME"        # python -m ocspy token
+agent_token = "CHANGE-ME"        # shared token (python -m ocspy token). "" = accept per-host tokens only (UI: Add host)
 # TLS (strongly recommended; `python -m ocspy gencert` makes a self-signed pair, or use your own certificate):
 # tls_cert = "/etc/ocspy/tls.crt"
 # tls_key = "/etc/ocspy/tls.key"

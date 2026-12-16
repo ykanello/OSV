@@ -2,6 +2,7 @@
 import base64
 import hmac
 import json
+import os
 import re
 import urllib.parse
 from datetime import datetime, timezone
@@ -26,7 +27,7 @@ SEV_SQL = "CASE v.severity WHEN 'CRITICAL' THEN 4 WHEN 'HIGH' THEN 3 WHEN 'MEDIU
 def page(title, body):
     nav = " ".join(f'<a href="{u}">{t}</a>' for u, t in
                    [("/", "Dashboard"), ("/alerts", "Alerts"), ("/hosts", "Hosts"), ("/software", "Software"),
-                    ("/vulns", "Vulnerabilities"), ("/cpe", "Windows mapping"), ("/feeds", "Feed status"), ("/report", "Report")])
+                    ("/vulns", "Vulnerabilities"), ("/cpe", "Windows mapping"), ("/feeds", "Feed status"), ("/report", "Report"), ("/enroll", "Add host")])
     return (f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
             f"<title>{e(title)} - ocspy</title><style>{CSS}</style><nav><h2>ocspy</h2>{nav}</nav><h3>{e(title)}</h3>{body}").encode()
 
@@ -51,6 +52,20 @@ def alert_rows(rs, ack=True):
             f'<td>{e(r["fixed"] or "no fix known")}</td><td><small>{e(r["first_seen"])}</small></td>'
             f'<td>{e(r["status"])} {form}</td></tr>')
     return out
+
+
+def enroll_commands(base, token, pin):
+    """Copy-paste enrolment commands for the two agents."""
+    lin = f"sudo ocspy-agent-configure {base} {token}" + (f" --pin-sha256 {pin}" if pin else "")
+    win = (f'powershell -File "C:\\Program Files\\ocspy\\ocspy-configure.ps1" -Server {base} -Token {token}'
+           + (f" -PinSha256 {pin}" if pin else ""))
+    return ("<p><b>Copy this now.</b> The token is not stored and cannot be shown again. It works for one host, "
+            f"and expires in {store.TOKEN_TTL_HOURS} hours if it is not used.</p>"
+            "<h4>Linux (with the ocspy-agent package installed)</h4>"
+            f"<pre style='white-space:pre-wrap'>{e(lin)}</pre>"
+            "<h4>Windows (with the ocspy-agent MSI installed, as Administrator)</h4>"
+            f"<pre style='white-space:pre-wrap'>{e(win)}</pre>"
+            "<p><small>Check that the server address above is the one this machine will use.</small></p>")
 
 
 def like_pat(text):
@@ -143,7 +158,7 @@ def make_handler(cfg, dbfactory, sync_event):
             db = dbfactory()
             try:
                 fn = {"/": self.dashboard, "/alerts": self.alerts, "/hosts": self.hosts, "/host": self.host, "/host/delete": self.host_delete,
-                      "/software": self.software, "/vulns": self.vulns, "/vuln": self.vuln, "/feeds": self.feeds, "/cpe": self.cpe, "/report": self.report_page,
+                      "/software": self.software, "/vulns": self.vulns, "/vuln": self.vuln, "/feeds": self.feeds, "/cpe": self.cpe, "/report": self.report_page, "/enroll": self.enroll,
                       "/api/alerts": self.api_alerts, "/alerts.atom": self.atom}.get(u.path)
                 if not fn:
                     return self._send(404, page("Not found", "<p>no such page</p>"))
@@ -164,6 +179,26 @@ def make_handler(cfg, dbfactory, sync_event):
                     f'<p><a class=btn href="/report?download=1">Download management report</a> <small><a href="/report">preview</a></small></p>'
                     f"<p>Open alerts: {sev}</p>" + sev_chart(by) + NOTE + table(ALERT_HDR, alert_rows(top)) + '<p><a href="/alerts">all alerts</a></p>')
             self._send(200, page("Dashboard", body))
+
+        def enroll(self, db, q):
+            if not pw:
+                return self._send(403, page("Add a host", "<p>Set <code>admin_password</code> first: this UI is open to anyone.</p>"))
+            self._send(200, page("Add a host", (
+                "<p>Creates a token for one new machine. You get a command to run on it; the first report "
+                "adds the host and ties the token to it.</p>"
+                "<p>For a host that is already listed, use <i>Issue token</i> on its page under <a href=/hosts>Hosts</a>.</p>"
+                "<form method=post action=/tokens/issue><button>Create enrolment command</button></form>")))
+
+        def token_section(self, db, hid):
+            used = db.execute("SELECT MAX(used) FROM agent_tokens WHERE host_id=?", (hid,)).fetchone()[0]
+            pending = db.execute("SELECT expires FROM agent_tokens WHERE host_id=? AND used IS NULL AND expires>?", (hid, store.now())).fetchone()
+            state = f"own token, in use since {e(used)}" if used else "no token of its own (reports with the shared agent_token)"
+            if pending:
+                state += f"; a new token is waiting for its first report (expires {e(pending[0])})"
+            btn = lambda action, label: (f'<form method=post action=/tokens/{action}><input type=hidden name=id value="{hid}">'
+                                         f"<button>{label}</button></form>")
+            revoke = " " + btn("revoke", "Revoke") if used or pending else ""
+            return f"<h4>Agent token</h4><p>{state}</p><p>{btn('issue', 'Issue token') if pw else ''}{revoke}</p>"
 
         def report_page(self, db, q):
             """Management report. ?download=1 makes the browser save it as a file instead of showing it."""
@@ -220,7 +255,7 @@ def make_handler(cfg, dbfactory, sync_event):
             info = (f"<p>{e(h['os_pretty'] or '')} &middot; kernel {e(h['kernel'] or '')} &middot; {e(h['arch'] or '')} &middot; {h['cpus']} cpu &middot; "
                     f"{h['mem_mb']} MB &middot; {e(h['ip'] or '')}<br><small>advisory ecosystem: {e(h['ecosystem'] or 'unknown - OS not supported for matching')}"
                     f" &middot; last seen {e(h['last_seen'])}</small></p>")
-            info += f'<p><a href="/host/delete?id={h["id"]}">Delete this host</a></p>'
+            info += f'<p><a href="/host/delete?id={h["id"]}">Delete this host</a></p>' + self.token_section(db, hid)
             self._send(200, page(h["hostname"], info + "<h4>Vulnerable components</h4>" + table(ALERT_HDR, alert_rows(al))
                                  + f"<h4>Installed software ({len(sw)})</h4>" + swform + table(["Name", "Version", "Source", "Location", ""], sw)))
 
@@ -325,7 +360,9 @@ def make_handler(cfg, dbfactory, sync_event):
             body = self.rfile.read(n)
             if self.path == "/api/inventory":
                 got = self.headers.get("Authorization", "")
-                if not token or not hmac.compare_digest(got, "Bearer " + token):
+                shared = bool(token) and hmac.compare_digest(got.encode(), ("Bearer " + token).encode())
+                own = got[7:] if not shared and got.startswith("Bearer " + store.TOKEN_PREFIX) else None
+                if not shared and not own:
                     return self._send(403, b"bad token", "text/plain")
                 try:
                     rep = json.loads(body)
@@ -335,7 +372,10 @@ def make_handler(cfg, dbfactory, sync_event):
                     return self._send(400, b"bad report", "text/plain")
                 db = dbfactory()
                 try:
-                    hid, new = store.ingest_inventory(db, rep)
+                    try:
+                        hid, new = store.ingest_inventory(db, rep, own)
+                    except store.ReportRefused as ex:
+                        return self._send(403, str(ex).encode(), "text/plain")
                     openn = db.execute("SELECT COUNT(*) FROM alerts WHERE host_id=? AND status='open'", (hid,)).fetchone()[0]
                 finally:
                     db.close()
@@ -365,6 +405,33 @@ def make_handler(cfg, dbfactory, sync_event):
                 finally:
                     db.close()
                 return self._send(303, b"", "text/plain", [("Location", "/hosts")])
+            if self.path == "/tokens/issue":
+                if not pw:
+                    return self._send(403, b"set admin_password first", "text/plain")
+                hid = intval(form.get("id"))
+                db = dbfactory()
+                try:
+                    if "id" in form and not db.execute("SELECT 1 FROM hosts WHERE id=?", (hid,)).fetchone():
+                        return self._send(404, b"no such host", "text/plain")
+                    new_token = store.issue_token(db, hid)
+                finally:
+                    db.close()
+                addr = self.headers.get("Host", "")
+                if not re.fullmatch(r"[A-Za-z0-9.\-]+(:\d+)?|\[[0-9A-Fa-f:]+\](:\d+)?", addr):
+                    addr = "SERVER:8443"
+                cert = os.path.expandvars(s.get("tls_cert") or "")
+                base = f"{'https' if cert else 'http'}://{addr}"
+                pin = tlsutil.fingerprint(cert).replace(":", "") if cert else ""
+                return self._send(200, page("Enrolment command", enroll_commands(base, new_token, pin)),
+                                  headers=[("Cache-Control", "no-store")])
+            if self.path == "/tokens/revoke":
+                hid = intval(form.get("id"))
+                db = dbfactory()
+                try:
+                    store.revoke_tokens(db, hid)
+                finally:
+                    db.close()
+                return self._send(303, b"", "text/plain", [("Location", f"/host?id={hid}" if hid is not None else "/hosts")])
             if self.path == "/cpe/map":
                 v, p, n = (form.get(k, "").strip().lower() for k in ("vendor", "product", "name"))
                 norm = C.normalise(form.get("name", ""))
