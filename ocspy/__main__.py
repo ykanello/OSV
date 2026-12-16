@@ -79,7 +79,7 @@ def main():
     threading.Thread(target=worker, daemon=True).start()
     srv = web.serve(cfg, lambda: store.connect(dbpath), ev)
     if not cfg.get("server", {}).get("agent_token"):
-        log("WARNING: no agent_token configured - agents cannot report")
+        log("no shared agent_token configured - only agents with a per-host token can report")
     log(f"listening on {'https' if srv.ctx else 'http'}://{srv.server_address[0]}:{srv.server_address[1]}  db={dbpath}"
         + (f"  (TLS >= {cfg['server'].get('tls_min_version', '1.3')})" if srv.ctx else "  (NO TLS)"))
     try:

@@ -94,6 +94,20 @@ next report if its agent still runs).
 * No Windows/macOS collectors, no hardware depth, no network discovery, no remote deploy - by design.
 * Put the UI behind TLS (reverse proxy) when exposing it; agent token and basic-auth password travel in clear otherwise.
 
+## Per-host tokens
+Each machine can have its own token, so a compromised one cannot report as, overwrite or delete another.
+
+* **New machine:** UI -> **Add host** -> *Create enrolment command*, then run the command it shows on the machine. The first report
+  creates the host and ties the token to it. It cannot claim the name of a host that already exists.
+* **Existing machine:** UI -> **Hosts** -> the host -> *Issue token*, then run the command on that machine. The shared token keeps
+  working for it until the new token is first used. The command rewrites the agent's settings: add back any `--scan` options.
+* **Rotate:** *Issue token* again; the old token stops working at the new one's first report.
+* **Revoke:** *Revoke* on the host page. While a shared `agent_token` is configured, the host accepts that again.
+* **Finish:** when every host has its own token, set `agent_token = ""` and restart the server to turn the shared token off.
+
+Tokens are stored as SHA-256, shown once, and expire after 24 hours if never used. Deleting a host deletes its token.
+No agent upgrade is needed. Issuing tokens requires `admin_password` to be set.
+
 ## Tests
     python -m unittest discover -s tests
 
