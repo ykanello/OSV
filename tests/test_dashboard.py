@@ -50,6 +50,38 @@ class Chart(unittest.TestCase):
         self.assertIn(".CRITICAL{background:rgba(242,73,92", html)
         self.assertNotIn("#f5b7b1", html)                              # old pastel colours are gone
 
+class FixFilter(unittest.TestCase):
+    def test_alert_list_filters_with_and_without_fix(self):
+        path = tempfile.mktemp(suffix=".db")
+        db = store.connect(path)
+        store.ingest_inventory(db, rep("web1", [{"name": "libssl3", "version": "3.0.11-1~deb12u2", "source": "dpkg",
+                                                  "src_name": "openssl", "src_version": "3.0.11-1~deb12u2"}]))
+        with db:
+            store.upsert_vuln(db, VULN, store.make_filter(db))
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM alerts WHERE COALESCE(fixed,'')<>''").fetchone()[0], 1)
+        db.close()
+        srv = web.serve({"server": {"listen": "127.0.0.1:0", "admin_password": "pw"}}, lambda: store.connect(path), threading.Event())
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        auth = {"Authorization": "Basic " + base64.b64encode(b"admin:pw").decode()}
+
+        def page(query):
+            req = urllib.request.Request(f"http://127.0.0.1:{srv.server_port}/alerts{query}", headers=auth)
+            return urllib.request.urlopen(req).read().decode()
+        try:
+            self.assertIn("libssl3", page("?fix=yes"))
+            self.assertNotIn("libssl3", page("?fix=no"))
+            self.assertIn("libssl3", page(""))
+            self.assertIn("libssl3", page("?fix=bogus"))                 # unknown value = no filter
+            self.assertIn('<option value="yes" selected>', page("?fix=yes"))
+            self.assertIn("fix=yes", page("?fix=yes&status=open"))       # kept by the status tabs
+            with store.connect(path) as c:
+                c.execute("UPDATE alerts SET fixed=NULL")
+            self.assertNotIn("libssl3", page("?fix=yes"))
+            self.assertIn("libssl3", page("?fix=no"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

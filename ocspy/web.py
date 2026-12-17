@@ -91,6 +91,11 @@ def sev_select(selected):
     return f'<select name=severity><option value="">all severities</option>{opts}</select>'
 
 
+def fix_select(selected):
+    opts = "".join(f'<option value="{v}"{" selected" if v == selected else ""}>{l}</option>' for v, l in (("yes", "with fix"), ("no", "without fix")))
+    return f'<select name=fix><option value="">fix: any</option>{opts}</select>'
+
+
 def qurl(path, **kw):
     kw = {k: v for k, v in kw.items() if v not in (None, "")}
     return path + ("?" + urllib.parse.urlencode(kw) if kw else "")
@@ -209,7 +214,10 @@ def make_handler(cfg, dbfactory, sync_event):
         def alerts(self, db, q):
             st = q.get("status", "open")
             host, pkg, sev = intval(q.get("host")), q.get("pkg", "").strip(), q.get("severity", "")
+            fix = q.get("fix", "") if q.get("fix") in ("yes", "no") else ""
             where, args = ["a.status=?"], [st]
+            if fix:
+                where.append("COALESCE(a.fixed,'')<>''" if fix == "yes" else "COALESCE(a.fixed,'')=''")
             if host is not None:
                 where.append("a.host_id=?")
                 args.append(host)
@@ -220,11 +228,11 @@ def make_handler(cfg, dbfactory, sync_event):
                 where.append("v.severity=?")
                 args.append(sev)
             rows = db.execute(f"{GROUPED_SQL} WHERE {' AND '.join(where)} {GROUP_BY} ORDER BY {SEV_SQL} DESC, a.id DESC LIMIT 1000", args).fetchall()
-            keep = {"host": host, "pkg": pkg, "severity": sev}
+            keep = {"host": host, "pkg": pkg, "severity": sev, "fix": fix}
             tabs = " | ".join(f'<a href="{e(qurl("/alerts", status=x, **keep))}">{x}</a>' for x in ("open", "acked", "resolved"))
-            clear = f' <a href="{e(qurl("/alerts", status=st))}">clear</a>' if (host is not None or pkg or sev) else ""
+            clear = f' <a href="{e(qurl("/alerts", status=st))}">clear</a>' if (host is not None or pkg or sev or fix) else ""
             form = (f'<form method=get action=/alerts><input type=hidden name=status value="{e(st)}">{host_select(db, host)} '
-                    f'<input name=pkg value="{e(pkg)}" placeholder="package contains"> {sev_select(sev)} <button>filter</button>{clear}</form>')
+                    f'<input name=pkg value="{e(pkg)}" placeholder="package contains"> {sev_select(sev)} {fix_select(fix)} <button>filter</button>{clear}</form>')
             shown = f"<p><small>{len(rows)} shown{' (limit 1000)' if len(rows) == 1000 else ''}</small></p>"
             self._send(200, page(f"Alerts ({st})", f"<p>{tabs} &middot; <a href='/alerts.atom'>atom</a> &middot; <a href='/api/alerts'>json</a></p>"
                                  + form + shown + NOTE + table(ALERT_HDR, alert_rows(rows))))
