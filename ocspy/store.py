@@ -55,7 +55,7 @@ CREATE INDEX IF NOT EXISTS agent_tokens_host ON agent_tokens(host_id);
 """
 
 OS_SOURCES = ("dpkg", "rpm", "apk")
-LANG_ECO = {"pip": "PyPI", "npm": "npm"}
+LANG_ECO = {"pip": "PyPI", "npm": "npm", "maven": "Maven"}
 SEV_RANK = {"UNKNOWN": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 
 
@@ -367,7 +367,7 @@ def ingest_inventory(conn, rep, token=None):
                     (host_id, p["name"], p["version"], p["source"], k[3], p.get("src_name"), p.get("src_version"), eco, mname, ts,
                      p.get("publisher")))
                 new_ids.append(cur.lastrowid)
-            if eco in ("PyPI", "npm", "cpe"):
+            if eco in ("PyPI", "npm", "Maven", "cpe"):
                 conn.execute("INSERT OR IGNORE INTO tracked(eco,package) VALUES(?,?)", (eco, mname))
         # alerts whose software vanished (upgraded/removed) are resolved
         conn.execute(

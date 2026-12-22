@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """ocspy agent: collect installed software and push it to the server. Python stdlib only.
 
-  agent.py --server https://inv.example:8443 --token SECRET [--pin-sha256 HEX | --ca-file crt] [--scan /srv] [--dry-run]
+  agent.py --server https://inv.example:8443 --token SECRET [--pin-sha256 HEX | --ca-file crt] [--scan /srv] [--no-java] [--dry-run]
 Run from cron/systemd timer, e.g.  17 * * * *  /usr/local/bin/ocspy-agent --server ... --token ...
 """
 import argparse
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 import platform
@@ -18,6 +19,7 @@ import ssl
 import subprocess
 import sys
 import urllib.parse
+import zipfile
 
 
 def run(cmd, timeout=180):
@@ -143,17 +145,103 @@ def pk_npm():
 
 
 _DIST = re.compile(r"^(?P<n>.+?)-(?P<v>\d[^-]*)\.(?:dist-info|egg-info)$")
+JAR_EXT = (".jar", ".war", ".ear")
+MAX_JAR = 512 * 1024 * 1024      # do not open archives bigger than this
+MAX_NESTED = 128 * 1024 * 1024   # ... or nested archives (fat jars, WARs) bigger than this
+# Jars without META-INF/maven metadata (stripped or repackaged) are only recognised by file name, and only for these:
+_JAR_NAMES = {"log4j-core": "org.apache.logging.log4j", "log4j-api": "org.apache.logging.log4j",
+              "log4j-slf4j-impl": "org.apache.logging.log4j", "log4j": "log4j", "slf4j-log4j12": "org.slf4j"}
+_JAR_FILE = re.compile(r"^(?P<n>.+?)-(?P<v>\d[^/]*?)(?:-SNAPSHOT)?\.(?:jar|war|ear)$")
 
 
-def scan(path):
-    """Find application-bundled libraries: python venvs (*.dist-info) and node_modules trees."""
+def _props(text):
+    d = {}
+    for line in text.splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, _, v = line.partition("=")
+            d[k.strip()] = v.strip()
+    return d
+
+
+def jar_components(fileobj, label, depth=0):
+    """Maven coordinates inside one archive: META-INF/maven/*/*/pom.properties, also in nested jars (fat jars, WARs)."""
     out = []
-    for root, dirs, _ in os.walk(path, followlinks=False):
+    try:
+        z = zipfile.ZipFile(fileobj)
+    except (zipfile.BadZipFile, OSError):
+        return out
+    with z:
+        for info in z.infolist()[:50000]:
+            n = info.filename
+            try:
+                if n.startswith("META-INF/maven/") and n.endswith("/pom.properties") and info.file_size < 65536:
+                    d = _props(z.read(n).decode("utf-8", "replace"))
+                    if d.get("groupId") and d.get("artifactId") and d.get("version"):
+                        out.append({"name": f"{d['groupId']}:{d['artifactId']}", "version": d["version"],
+                                    "source": "maven", "location": label})
+                elif depth < 2 and n.lower().endswith(JAR_EXT) and info.file_size <= MAX_NESTED:
+                    out += jar_components(io.BytesIO(z.read(n)), f"{label}!{n}", depth + 1)
+            except (OSError, zipfile.BadZipFile, RuntimeError, ValueError, NotImplementedError):
+                continue
+    return out
+
+
+def scan_jar(path):
+    try:
+        if os.path.getsize(path) > MAX_JAR:
+            return []
+        with open(path, "rb") as f:
+            found = jar_components(f, path)
+    except OSError:
+        return []
+    if not found:      # no Maven metadata: fall back to the file name for a few well-known libraries
+        m = _JAR_FILE.match(os.path.basename(path))
+        if m and m["n"] in _JAR_NAMES:
+            found = [{"name": f"{_JAR_NAMES[m['n']]}:{m['n']}", "version": m["v"], "source": "maven", "location": path}]
+    return found
+
+
+def jvm_at(home):
+    """A JDK/JRE that is not a distro package: <home>/release holds JAVA_VERSION (and IMPLEMENTOR)."""
+    if not (os.path.isfile(os.path.join(home, "bin", "java")) or os.path.isfile(os.path.join(home, "bin", "java.exe"))):
+        return None
+    try:
+        d = {k: v.strip('"') for k, v in _props(open(os.path.join(home, "release"), errors="replace").read()).items()}
+    except OSError:
+        return None
+    if not d.get("JAVA_VERSION"):
+        return None
+    vendor = re.sub(r"\s+", "-", d.get("IMPLEMENTOR", "unknown").strip()).lower()
+    return {"name": f"jvm-{vendor}", "version": d["JAVA_VERSION"], "source": "java", "location": home}
+
+
+def pk_java():
+    """The JVM named by JAVA_HOME, unless it is under /usr/lib/jvm (the distro package already reports it)."""
+    home = os.environ.get("JAVA_HOME", "")
+    if home and not os.path.realpath(home).startswith("/usr/lib/jvm"):
+        j = jvm_at(home)
+        return [j] if j else []
+    return []
+
+
+def scan(path, java=True):
+    """Find application-bundled libraries: python venvs (*.dist-info), node_modules trees, and (java=True)
+    Maven jars/wars/ears plus JVM installs."""
+    out = []
+    for root, dirs, files in os.walk(path, followlinks=False):
         dirs[:] = [d for d in dirs if d not in (".git", "proc", "sys", "__pycache__")]
         for d in list(dirs):
             m = _DIST.match(d)
             if m:
                 out.append({"name": m["n"], "version": m["v"], "source": "pip", "location": root})
+        if java:
+            if "release" in files:
+                j = jvm_at(root)
+                if j:
+                    out.append(j)
+            for f in files:
+                if f.lower().endswith(JAR_EXT):
+                    out += scan_jar(os.path.join(root, f))
         if os.path.basename(root) == "node_modules":
             for d in dirs:
                 subs = [d] if not d.startswith("@") else [f"{d}/{s}" for s in os.listdir(os.path.join(root, d))]
@@ -198,10 +286,10 @@ def pk_windows():
     return out
 
 
-def collect(scan_paths):
-    pk = pk_dpkg() + pk_rpm() + pk_apk() + pk_windows() + pk_pip() + pk_npm()
+def collect(scan_paths, java=True):
+    pk = pk_dpkg() + pk_rpm() + pk_apk() + pk_windows() + pk_pip() + pk_npm() + (pk_java() if java else [])
     for p in scan_paths:
-        pk += scan(p)
+        pk += scan(p, java)
     seen, uniq = set(), []
     for p in pk:
         k = (p["name"], p["version"], p["source"], p.get("location", ""))
@@ -254,10 +342,11 @@ def main():
                     help="trust only a server certificate with this SHA-256 fingerprint (for self-signed servers)")
     ap.add_argument("--ca-file", help="PEM file with the CA / self-signed certificate to trust instead of the system store")
     ap.add_argument("--min-tls", choices=["1.2", "1.3"], default="1.3", help="minimum TLS version (default 1.3)")
-    ap.add_argument("--scan", action="append", default=[], help="extra directory to scan for venvs/node_modules")
+    ap.add_argument("--scan", action="append", default=[], help="extra directory to scan for venvs, node_modules and Java jars/JVMs")
+    ap.add_argument("--no-java", action="store_true", help="with --scan: skip jar/war/ear files and JVM installs")
     ap.add_argument("--dry-run", action="store_true", help="print the report instead of sending it")
     a = ap.parse_args()
-    rep = collect(a.scan)
+    rep = collect(a.scan, not a.no_java)
     if a.dry_run or not a.server:
         json.dump(rep, sys.stdout, indent=1)
         return
