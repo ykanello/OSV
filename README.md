@@ -76,7 +76,7 @@ WARs are covered) and reads the Maven coordinates from `META-INF/maven/*/*/pom.p
 the Log4Shell advisories with fixed-in version. Jars without that metadata are only recognised by file name, and only for the
 log4j family. A JVM that is not a distro package (a tarball JDK under DIR, or the one in `JAVA_HOME`) is inventoried from its
 `release` file as `jvm-<vendor>`; OSV has no advisories for the JDK itself, so it is listed but never alerts (distro-packaged
-JDKs are matched as usual through dpkg/rpm/apk). `--no-java` switches all of this off. Archives over 512 MiB (nested: 128 MiB) are skipped.
+JDKs are matched as usual through dpkg/rpm/apk). `--scan` takes wildcards (`--scan '/var/lib/docker/overlay2/*/merged/usr/lib/unifi'` reaches into a running container's filesystem; only running containers have a `merged` directory, so the pattern survives the container being recreated, which a fixed layer path would not). A pattern that matches nothing prints a warning, and what it used to report then counts as removed. `--no-java` switches all of this off. Archives over 512 MiB (nested: 128 MiB) are skipped.
 Limit: the version is what the jar says; a library repackaged ("shaded") into another jar without its `pom.properties` is not seen.
 
 ## How matching works
@@ -152,7 +152,7 @@ pinning by public key, so renewing a pinned certificate means re-enrolling agent
   copies the agent to `C:\Program Files\ocspy`, writes the settings to `C:\ProgramData\ocspy\agent.json` (SYSTEM and
   Administrators only), registers an hourly scheduled task running as SYSTEM, and sends the first report. Unattended:
 
-      msiexec /i ocspy-agent-0.6.7.msi /qn SERVER=https://inv:8443 TOKEN=SECRET PIN=SHA256HEX SCAN="C:\apps;D:\srv"
+      msiexec /i ocspy-agent-0.6.8.msi /qn SERVER=https://inv:8443 TOKEN=SECRET PIN=SHA256HEX SCAN="C:\apps;D:\srv"
 
   The token is hidden from the MSI log and is not left in the registry. Without `SERVER` it only installs the files; enrol later with
   `powershell -File "C:\Program Files\ocspy\ocspy-configure.ps1" -Server ... -Token ... -PinSha256 ...`. Upgrading keeps the
@@ -163,9 +163,9 @@ pinning by public key, so renewing a pinned certificate means re-enrolling agent
 Two architecture-independent `.deb`s (Debian 12/13, Ubuntu 22.04/24.04; Python 3.11+, or 3.10 with `python3-tomli`):
 
     # server (generates /etc/ocspy/ocspy.toml with a random agent token + admin password, enables the service)
-    sudo apt install ./ocspy-server_0.6.7-1_all.deb
+    sudo apt install ./ocspy-server_0.6.8-1_all.deb
     # every machine to inventory
-    sudo apt install ./ocspy-agent_0.6.7-1_all.deb
+    sudo apt install ./ocspy-agent_0.6.8-1_all.deb
     sudo ocspy-agent-configure https://SERVER:8443 TOKEN --pin-sha256 FINGERPRINT [--scan /srv]   # hourly timer + first report
 
 The server generates a self-signed certificate and listens on `https://0.0.0.0:8443` (TLS 1.3 only); the postinst prints the
@@ -205,7 +205,7 @@ unattended installs, or changed later with `dpkg-reconfigure`:
     ocspy-server ocspy-server/listen_port string 9443
     ocspy-server ocspy-server/cert_names string inventory.example.org, 203.0.113.10
     EOF
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./ocspy-server_0.6.7-1_all.deb
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./ocspy-server_0.6.8-1_all.deb
 
     # every client (token + fingerprint come from the server install output / /etc/ocspy/ocspy.toml)
     cat <<EOF | sudo debconf-set-selections
@@ -213,7 +213,7 @@ unattended installs, or changed later with `dpkg-reconfigure`:
     ocspy-agent ocspy-agent/token password TOKEN
     ocspy-agent ocspy-agent/pin string FINGERPRINT
     EOF
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./ocspy-agent_0.6.7-1_all.deb
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ./ocspy-agent_0.6.8-1_all.deb
 
 Notes: answers are applied on first install and on `dpkg-reconfigure`, never on a plain upgrade (so manual edits to
 `/etc/ocspy/ocspy.toml` survive). Changing the certificate names regenerates the certificate, so pinned agents need

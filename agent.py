@@ -7,6 +7,7 @@ Run from cron/systemd timer, e.g.  17 * * * *  /usr/local/bin/ocspy-agent --serv
 import argparse
 import hashlib
 import hmac
+import glob
 import http.client
 import io
 import json
@@ -286,9 +287,24 @@ def pk_windows():
     return out
 
 
+def expand_scan(paths):
+    """--scan values may contain shell-style wildcards (e.g. /var/lib/docker/overlay2/*/merged/usr/lib/unifi: only running
+    containers have a merged dir, so the pattern keeps working when a container is recreated). A literal path is used as is."""
+    out = []
+    for p in paths:
+        if os.path.exists(p) or not any(c in p for c in "*?["):
+            out.append(p)
+            continue
+        hits = sorted(glob.glob(p))
+        if not hits:
+            print(f"warning: --scan pattern matches nothing: {p}", file=sys.stderr)
+        out += hits
+    return out
+
+
 def collect(scan_paths, java=True):
     pk = pk_dpkg() + pk_rpm() + pk_apk() + pk_windows() + pk_pip() + pk_npm() + (pk_java() if java else [])
-    for p in scan_paths:
+    for p in expand_scan(scan_paths):
         pk += scan(p, java)
     seen, uniq = set(), []
     for p in pk:
@@ -342,7 +358,7 @@ def main():
                     help="trust only a server certificate with this SHA-256 fingerprint (for self-signed servers)")
     ap.add_argument("--ca-file", help="PEM file with the CA / self-signed certificate to trust instead of the system store")
     ap.add_argument("--min-tls", choices=["1.2", "1.3"], default="1.3", help="minimum TLS version (default 1.3)")
-    ap.add_argument("--scan", action="append", default=[], help="extra directory to scan for venvs, node_modules and Java jars/JVMs")
+    ap.add_argument("--scan", action="append", default=[], help="extra directory (wildcards allowed) to scan for venvs, node_modules and Java jars/JVMs")
     ap.add_argument("--no-java", action="store_true", help="with --scan: skip jar/war/ear files and JVM installs")
     ap.add_argument("--dry-run", action="store_true", help="print the report instead of sending it")
     a = ap.parse_args()
