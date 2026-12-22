@@ -74,6 +74,20 @@ class JavaScan(unittest.TestCase):
         self.assertEqual(agent.scan(self.root), [
             {"name": "jvm-eclipse-adoptium", "version": "17.0.2", "source": "java", "location": home}])
 
+    def test_scan_wildcards(self):
+        for layer in ("aaa", "bbb"):
+            os.makedirs(os.path.join(self.root, "ov", layer, "merged", "app"))
+        os.makedirs(os.path.join(self.root, "ov", "ccc", "diff", "app"))   # not a merged dir: must not match
+        make_jar(os.path.join(self.root, "ov", "aaa", "merged", "app", "x-1.0.jar"), "g", "x", "1.0")
+        make_jar(os.path.join(self.root, "ov", "ccc", "diff", "app", "y-1.0.jar"), "g", "y", "1.0")
+        pat = os.path.join(self.root, "ov", "*", "merged", "app")
+        got = {p["name"] for p in agent.collect([pat])["packages"] if p["source"] == "maven"}
+        self.assertEqual(got, {"g:x"})
+        self.assertEqual(agent.expand_scan([os.path.join(self.root, "nothing*")]), [])
+        lit = os.path.join(self.root, "we[ird")                            # literal path that exists wins over globbing
+        os.makedirs(lit)
+        self.assertEqual(agent.expand_scan([lit]), [lit])
+
     def test_log4shell_alert_end_to_end(self):
         db = store.connect(os.path.join(self.root, "t.db"))
         store.ingest_inventory(db, rep("app1", [{"name": "org.apache.logging.log4j:log4j-core", "version": "2.14.1",

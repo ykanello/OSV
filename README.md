@@ -76,7 +76,7 @@ WARs are covered) and reads the Maven coordinates from `META-INF/maven/*/*/pom.p
 the Log4Shell advisories with fixed-in version. Jars without that metadata are only recognised by file name, and only for the
 log4j family. A JVM that is not a distro package (a tarball JDK under DIR, or the one in `JAVA_HOME`) is inventoried from its
 `release` file as `jvm-<vendor>`; OSV has no advisories for the JDK itself, so it is listed but never alerts (distro-packaged
-JDKs are matched as usual through dpkg/rpm/apk). `--no-java` switches all of this off. Archives over 512 MiB (nested: 128 MiB) are skipped.
+JDKs are matched as usual through dpkg/rpm/apk). `--scan` takes wildcards (`--scan '/var/lib/docker/overlay2/*/merged/usr/lib/unifi'` reaches into a running container's filesystem; only running containers have a `merged` directory, so the pattern survives the container being recreated, which a fixed layer path would not). A pattern that matches nothing prints a warning, and what it used to report then counts as removed. `--no-java` switches all of this off. Archives over 512 MiB (nested: 128 MiB) are skipped.
 Limit: the version is what the jar says; a library repackaged ("shaded") into another jar without its `pom.properties` is not seen.
 
 ## How matching works
