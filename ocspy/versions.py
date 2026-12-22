@@ -146,6 +146,39 @@ def generic_cmp(a, b):
     return sign * (1 if isinstance(rest[0], int) else -1)
 
 
+# ---------------------------------------------------------------- maven
+_MVN_Q = {"alpha": 1, "a": 1, "beta": 2, "b": 2, "milestone": 3, "m": 3, "rc": 4, "cr": 4,
+          "snapshot": 5, "": 6, "ga": 6, "final": 6, "release": 6, "sp": 7}
+
+
+def _mvn_tokens(v):
+    out = []
+    for t in re.findall(r"\d+|[A-Za-z]+", v.lower()):
+        if t.isdigit():
+            out.append((1, int(t), ""))
+        else:
+            q = _MVN_Q.get(t, 8)             # unknown qualifier sorts after sp, by name
+            out.append((0, q, t if q == 8 else ""))
+    return out
+
+
+def maven_cmp(a, b):
+    """Maven ComparableVersion, simplified: numbers numerically, qualifiers alpha < beta < milestone < rc < snapshot < release < sp."""
+    ta, tb = _mvn_tokens(a), _mvn_tokens(b)
+    for i in range(max(len(ta), len(tb))):
+        x = ta[i] if i < len(ta) else None
+        y = tb[i] if i < len(tb) else None
+        if x is None:       # missing part counts as 0 against a number, as "release" against a qualifier
+            x = (1, 0, "") if y[0] == 1 else (0, 6, "")
+        if y is None:
+            y = (1, 0, "") if x[0] == 1 else (0, 6, "")
+        if x != y:
+            if x[0] != y[0]:
+                return 1 if x[0] == 1 else -1
+            return _sgn(x[1:], y[1:])
+    return 0
+
+
 # ---------------------------------------------------------------- apk
 _APK_SUF = {"alpha": -4, "beta": -3, "pre": -2, "rc": -1, "cvs": 1, "svn": 2, "git": 3, "hg": 4, "p": 5}
 
@@ -250,7 +283,7 @@ _CMP = {
     "Debian": dpkg_cmp, "Ubuntu": dpkg_cmp, "Alpine": apk_cmp,
     "Rocky Linux": rpm_cmp, "AlmaLinux": rpm_cmp, "Red Hat": rpm_cmp, "SUSE": rpm_cmp, "openSUSE": rpm_cmp,
     "PyPI": pep440_cmp, "npm": semver_cmp, "Go": semver_cmp, "crates.io": semver_cmp,
-    "RubyGems": generic_cmp, "Maven": generic_cmp, "NuGet": semver_cmp,
+    "RubyGems": generic_cmp, "Maven": maven_cmp, "NuGet": semver_cmp,
 }
 
 

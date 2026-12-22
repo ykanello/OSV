@@ -2,7 +2,7 @@
 
 OS ecosystems (Debian, Ubuntu, Alpine, Rocky, Alma): bootstrap from <eco>/all.zip once, then poll
 <eco>/modified_id.csv and fetch every advisory modified since the cursor.
-Language ecosystems (PyPI, npm): too large to mirror, so only advisories for packages we actually
+Language ecosystems (PyPI, npm, Maven): too large to mirror, so only advisories for packages we actually
 inventory are kept: new packages are back-filled through api.osv.dev, then the same change stream is followed.
 """
 import csv

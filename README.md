@@ -64,15 +64,26 @@ host with live OSV advisories, plus a made-up Windows host (`WS-ACCOUNTING-07`) 
 
 ## What is collected
 dpkg, rpm and apk packages (Debian/Ubuntu, Rocky/Alma/RHEL-family, Alpine), global pip and npm packages, plus
-`--scan DIR` for libraries bundled with applications (venv `*.dist-info`, `node_modules/**/package.json`).
+`--scan DIR` for libraries bundled with applications (venv `*.dist-info`, `node_modules/**/package.json`, and Java
+`*.jar`/`*.war`/`*.ear`, see below).
 Basic host data: OS, kernel, arch, IP, CPU count, RAM. Debian/Ubuntu packages are matched by *source* package
 and source version, which is how those distros publish advisories.
+
+## Java
+`--scan DIR` also opens every `.jar`, `.war` and `.ear` under DIR (and jars nested inside them, two levels deep, so fat jars and
+WARs are covered) and reads the Maven coordinates from `META-INF/maven/*/*/pom.properties`. They are reported as
+`groupId:artifactId` and matched against the OSV **Maven** ecosystem, e.g. `org.apache.logging.log4j:log4j-core` 2.14.1 raises
+the Log4Shell advisories with fixed-in version. Jars without that metadata are only recognised by file name, and only for the
+log4j family. A JVM that is not a distro package (a tarball JDK under DIR, or the one in `JAVA_HOME`) is inventoried from its
+`release` file as `jvm-<vendor>`; OSV has no advisories for the JDK itself, so it is listed but never alerts (distro-packaged
+JDKs are matched as usual through dpkg/rpm/apk). `--no-java` switches all of this off. Archives over 512 MiB (nested: 128 MiB) are skipped.
+Limit: the version is what the jar says; a library repackaged ("shaded") into another jar without its `pom.properties` is not seen.
 
 ## How matching works
 1. Host OS -> advisory ecosystem (`Debian:12`, `Ubuntu:24.04`, `Alpine:v3.20`, `Rocky Linux:9`, ...).
 2. OS ecosystems: first run downloads `<eco>/all.zip`, then polls `<eco>/modified_id.csv` for anything newer than the
    cursor. Only advisories for ecosystems you actually run are kept.
-3. PyPI/npm are too large to mirror: advisories are kept only for packages in your inventory. New packages are
+3. PyPI/npm/Maven are too large to mirror: advisories are kept only for packages in your inventory. New packages are
    back-filled through `api.osv.dev`; the change stream keeps them current.
 4. Ranges are evaluated with native comparators (dpkg, rpm, apk, PEP 440, semver) per the OSV range spec.
 5. New open alerts are pushed as one digest per cycle to webhook / SMTP / command. UI also has
@@ -88,7 +99,7 @@ next report if its agent still runs).
 ## Limits (be aware)
 * Distro advisories only exist for *supported* releases; an EOL OS shows inventory but no alerts (host page says so).
 * Vendor-patched backports are handled correctly only because distro advisories use distro versions.
-  Software installed from tarballs/containers is only seen via `--scan` for pip/npm.
+  Software installed from tarballs/containers is only seen via `--scan` for pip/npm/Java.
 * Severity is computed from CVSS v3 vectors when present, else from the source's label; otherwise `UNKNOWN`
   (which always notifies). CVSS v4/v2 vectors are not scored.
 * No Windows/macOS collectors, no hardware depth, no network discovery, no remote deploy - by design.
@@ -126,7 +137,7 @@ pinning by public key, so renewing a pinned certificate means re-enrolling agent
 
 ## Windows
 * `windows/ocspy-agent.ps1` (PowerShell 5.1+, no Python needed) or `agent.py` on Windows (reads the registry via `winreg`).
-  Both report installed programs (HKLM 64/32-bit + HKCU), global pip/npm, and `-Scan`/`--scan` directories.
+  Both report installed programs (HKLM 64/32-bit + HKCU), global pip/npm, and `-Scan`/`--scan` directories. Java jar scanning is only in `agent.py`, not in the PowerShell agent.
 * **Matching (NVD/CPE):** OSV has no Windows-application ecosystem, so Windows programs are matched against the
   NVD CVE API 2.0 through a CPE map: program name + publisher -> `vendor:product`.
   1. A small built-in map (7-Zip, Chrome, Firefox, VLC, PuTTY, Notepad++, ...) and conservative auto-mapping via the
